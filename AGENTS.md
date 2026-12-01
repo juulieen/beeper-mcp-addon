@@ -19,12 +19,13 @@ The `pre-commit` hook (`scripts/hooks/`, enabled by `npm install`) runs `check` 
 
 ## Files
 
-- `src/index.ts`: CLI dispatch (`install`, `login`, `status`, `watch`…), then the MCP server: token renewal (expiry or 401 → approve again in Beeper, same scope, retried once; a token approved during this run is never asked for again), instructions, the 5 tools, the wrapper that adds the update and token-expiry notices.
+- `src/index.ts`: CLI dispatch (`install`, `login`, `status`, `watch`…), then the MCP server: token renewal (expiry or 401 → approve again in Beeper, same scope, retried once; a token approved during this run is never asked for again), instructions, the 8 tools, the wrapper that adds the update and token-expiry notices.
 - `src/auth.ts`: OAuth with Beeper (PKCE, dynamic registration), `getToken`, `tokenInfo` / `tokenExpiry` (expiry and scope from `/oauth/userinfo`; tokens last 30 days), `savedScope` (a renewal asks for the same access level, never more; a token saved without its scope gets it from `tokenInfo` while it still works), `status`.
 - `src/secret-store.ts`: token in macOS Keychain / Windows DPAPI / Linux Secret Service, fallback file 0600; moves a file token into a keyring once one exists.
 - `src/install.ts`: adds/removes the server in 8 MCP clients (JSON, VS Code `servers`, Codex TOML, Claude Code CLI).
 - `src/messages.ts`: compact one-line view of messages and reactions for the agent (`get_new_messages`, `get_reactions`), `fileTime` (file names of batch downloads).
-- `src/listen.ts`: Beeper WebSocket (`/v1/ws`) + history, shared by `watch` and `wait_for_message`.
+- `src/listen.ts`: Beeper WebSocket (`/v1/ws`) + history, shared by `watch`, `wait_for_message` and the notifier.
+- `src/notify.ts`: durable waits (`notify` CLI and the `notify_on_message` / `list_notifications` / `cancel_notification` tools): the 0600 waits file under a lock, the background notifier (catch-up from each wait's `since` on every connection, ordered delivery with retries, heartbeat file), and the user service (systemd / launchd / logon task).
 - `src/watch.ts`: `watch` command (also the `beeper-watch` bin). `src/video.ts`: ffprobe check + ffmpeg conversion. `src/update.ts`: once-a-day update notice. `src/media.ts`: `beeper-mcp://` URIs, `safeFileName` (sender-chosen attachment names), `WORK_DIR` (per-user folder for downloads and converted videos: `~/.cache/beeper-mcp-addon` on Linux), `clip` (limits text from outside).
 - `manifest.json`: Claude Desktop `.mcpb` (`npm run bundle`). `server.json`: MCP registry entry.
 - `.github/workflows/`: `ci` (3 OS), `release` (on a GitHub release: CI, then npm trusted publishing with provenance and the `.mcpb` in separate jobs), `mcp-registry` (after release, GitHub OIDC).
@@ -34,7 +35,7 @@ The `pre-commit` hook (`scripts/hooks/`, enabled by `npm install`) runs `check` 
 ## Rules that must not break
 
 1. **The token never appears** in argv, logs, errors, tool results, client configs or network requests other than to Beeper. Secrets reach child processes on stdin only.
-2. **No telemetry.** The only outside requests are the update check (public npm + GitHub releases, nothing about the user).
+2. **No telemetry.** The only outside requests are the update check (public npm + GitHub releases, nothing about the user) and the webhooks the user sets up with `notify` (https, or http to localhost; through MCP: no command, text only for a one-time wait, `since` at most 7 days back).
 3. **Pinned versions.** `install` writes `beeper-mcp-addon@<exact version>`; never `@latest`. Updates are announced, never automatic.
 4. **Tools that act for the user** say "confirm with the user" in their description and carry the right annotations (`readOnlyHint`, `destructiveHint`, `openWorldHint`). `npm run check` enforces the wording.
 5. **Text from outside** (messages, file names, release notes) given to the agent is framed as data and length-limited.
@@ -64,7 +65,7 @@ A `Stop` hook (`node scripts/review-state.mjs stop-hook`, in `.claude/settings.j
 | Review | Agent file | Model | Scope |
 |---|---|---|---|
 | docs | `.agents/agents/doc-reviewer.md` | sonnet | `src/`, README, AGENTS.md, `docs/`, manifest, server.json, package.json |
-| security | `.agents/agents/security-reviewer.md` | opus | auth, secret store, install, update, listen, watch, media, messages, tools, video, dependencies, workflows, hooks |
+| security | `.agents/agents/security-reviewer.md` | opus | auth, secret store, install, update, listen, watch, notify, media, messages, tools, video, dependencies, workflows, hooks |
 
 Give the subagent only its task ("Review the current changes"), not your conclusions. Fix what it reports and run it again; it records its own pass (`review-state.mjs pass <review>`). Don't record a pass yourself. `release-notes-reviewer.md` runs during `/release`.
 

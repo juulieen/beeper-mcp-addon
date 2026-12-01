@@ -17,9 +17,11 @@ type Entry = {
   type?: string;
   text?: string;
   isSender?: boolean;
+  isHidden?: boolean;
   attachments?: { type?: string; fileName?: string }[];
 };
-type Chat = { id: string; title?: string; network?: string };
+type Chat = { id: string; localChatID?: string; title?: string; network?: string };
+export type RawMessage = Entry;
 
 export type IncomingMessage = {
   event: "message";
@@ -58,6 +60,8 @@ export function createClient(token: string) {
   }
 
   const matches = (e: Entry, f: Filter) =>
+    !e.isHidden &&
+    e.type !== "REACTION" &&
     !(e.isSender && !f.includeOwn) &&
     !(f.from && !`${e.senderName ?? ""} ${e.senderID ?? ""}`.toLowerCase().includes(f.from.toLowerCase()));
 
@@ -90,12 +94,35 @@ export function createClient(token: string) {
     return out.sort((a, b) => (a.time ?? "").localeCompare(b.time ?? ""));
   }
 
+  /**
+   * Every matching message of one chat newer than `since` (inclusive), oldest first, reading back
+   * at most `maxPages` pages of 20. `complete` is false when older pages were left unread.
+   */
+  async function history(chatID: string, since: Date, f: Filter, maxPages = 25): Promise<{ messages: IncomingMessage[]; complete: boolean }> {
+    const found: Entry[] = [];
+    let cursor: string | undefined;
+    for (let page = 0; page < maxPages; page++) {
+      const q = cursor ? `?cursor=${encodeURIComponent(cursor)}&direction=before` : "";
+      const res = await api<{ items?: Entry[]; hasMore?: boolean; oldestCursor?: string }>(`/chats/${encodeURIComponent(chatID)}/messages${q}`);
+      const items = res.items ?? [];
+      for (const e of items) if (e.timestamp && new Date(e.timestamp) >= since && matches({ ...e, chatID: e.chatID ?? chatID }, f)) found.push({ ...e, chatID: e.chatID ?? chatID });
+      const oldest = items.at(-1)?.timestamp;
+      if (!items.length || !res.hasMore || !res.oldestCursor || (oldest && new Date(oldest) < since)) {
+        const out = await Promise.all(found.map(format));
+        return { messages: out.sort((a, b) => (a.time ?? "").localeCompare(b.time ?? "")), complete: true };
+      }
+      cursor = res.oldestCursor;
+    }
+    const out = await Promise.all(found.map(format));
+    return { messages: out.sort((a, b) => (a.time ?? "").localeCompare(b.time ?? "")), complete: false };
+  }
+
   /** Listen until close(). Reconnects with backoff; `onDisconnect` reports each drop. */
   function listen(
     subscribed: string[],
     f: Filter,
     handlers: {
-      onMessage: (m: IncomingMessage) => void;
+      onMessage: (m: IncomingMessage, raw: RawMessage) => void;
       onReady?: (titles: string) => void;
       onDisconnect?: (info: { code: number; reason?: string; retryInSeconds: number }) => void;
       onError?: (message: string) => void;
@@ -125,7 +152,7 @@ export function createClient(token: string) {
             if (seen.has(key)) continue; // the same message is upserted again once confirmed
             seen.add(key);
             if (seen.size > 5000) seen.delete(seen.values().next().value!);
-            if (matches(e, f)) void format(e).then(handlers.onMessage);
+            if (matches(e, f)) void format(e).then((m) => handlers.onMessage(m, e));
           }
         } else if (msg.type === "error") {
           handlers.onError?.(msg.message ?? JSON.stringify(msg));
@@ -175,5 +202,5 @@ export function createClient(token: string) {
     });
   }
 
-  return { api, resolveChats, recentMessages, listen, nextMessage };
+  return { api, chatInfo, matches, resolveChats, recentMessages, history, listen, nextMessage };
 }
