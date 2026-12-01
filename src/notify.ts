@@ -324,6 +324,28 @@ export async function daemonSummary(): Promise<string> {
   return `running (pid ${s.pid}, version ${s.version}): ${s.state}`;
 }
 
+export const serviceInstalled = () => stat(serviceFile(platform())).then(() => true, () => false);
+
+/** How to run this CLI again, the way this copy was started (for the hints printed to the user). */
+export const cliCommand = () => runCommand().slice(0, -2).map((a) => (/[\s"]/.test(a) ? JSON.stringify(a) : a)).join(" ");
+
+/** What the user should know after adding a wait: who does the waiting, and whether it survives a reboot. */
+export async function afterAddHint(once: boolean): Promise<string[]> {
+  const lines = [
+    `How it works: a background notifier (not the assistant, the MCP server or this terminal) waits for the message, then acts ${once ? "once" : "on every message"}. ` +
+      "If Beeper is closed or the computer sleeps, it catches up when they are back.",
+  ];
+  const running = (await daemonStatus())?.running;
+  if (!running) lines.push(`⚠ The notifier did not start, so nothing will be sent yet. See ${LOG_FILE}`);
+  if (await serviceInstalled()) lines.push("It starts at every login (user service installed).");
+  else
+    lines.push(
+      "⚠ Without the user service, the notifier stops at logout or reboot (waits are kept and resume when it runs again). Install it once with:",
+      `   ${cliCommand()} notify service install`,
+    );
+  return lines;
+}
+
 /** Starts the notifier if it isn't running: through the user service when installed, else as a detached process. */
 export async function ensureDaemon(entry = process.argv[1]): Promise<string> {
   if ((await daemonStatus())?.running) return daemonSummary();
@@ -648,8 +670,8 @@ Waits survive the assistant's session and restarts; nothing is missed while Beep
   run                    Run the notifier in the foreground (what the service runs)
   stop                   Stop a running notifier
   service install [--dry-run] | uninstall
-                         Start the notifier at login (systemd user service, launchd agent
-                         or logon task). Re-run install after updating beeper-mcp-addon.
+                         Start the notifier at login (systemd user service; launchd agent or
+                         logon task, experimental). Re-run install after updating beeper-mcp-addon.
 
 Files: ${WAITS_FILE} (waits), ${LOG_FILE} (log)`;
 
@@ -689,6 +711,7 @@ export async function notifyCli(argv: string[]): Promise<void> {
     );
     console.log(`Added ${w.id}: ${w.chat ?? w.chatID}${w.from ? ` from "${w.from}"` : ""}, since ${w.since}, ${w.once ? "once" : "every message"} → ${describeTarget(w.target)}`);
     console.log(`Notifier: ${await ensureDaemon()}`);
+    for (const line of await afterAddHint(w.once)) console.log(line);
   } else if (sub === "list") {
     const waits = (await readWaits()).map(publicWait);
     const daemon = await daemonSummary();

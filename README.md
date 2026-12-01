@@ -255,11 +255,11 @@ The text is left out unless the wait has `--include-text`: the assistant you wak
 | `notify list [--json]` | Waits (URLs shown as their site) and the notifier's state |
 | `notify remove <id>… \| all` | Delete waits |
 | `notify test <id>` | Send a test event to a wait's target |
-| `notify service install` | Start the notifier at login: systemd user service on Linux, launchd agent on macOS, logon task on Windows. `--dry-run` shows the file. Run it again after updating |
+| `notify service install` | Start the notifier at login: systemd user service on Linux; launchd agent on macOS and logon task on Windows (both experimental: not yet tried on a real machine). `--dry-run` shows the file. Run it again after updating |
 | `notify service uninstall` | Remove that service (waits are kept) |
 | `notify run` / `notify stop` | Run the notifier in the foreground / stop it |
 
-Without the service, `notify add` and `notify_on_message` start the notifier in the background; it then stops at logout or reboot, and waits resume once it runs again.
+Without the service, `notify add` and `notify_on_message` start the notifier in the background; it then stops at logout or reboot, and waits resume once it runs again. Both say so after adding a wait, with the command to install the service. The notifier is its own process: closing the assistant, its MCP server or the terminal doesn't stop it.
 
 **Nothing is missed.** Each wait keeps the time of the last message it handled. Every time the notifier (re)connects to Beeper, after a restart, a sleep or Beeper being closed, it first reads each chat's history since then. A message is never delivered twice. If the URL fails, the notifier retries after 30 s, then less and less often (at most hourly), until it works or you remove the wait; `notify list` shows the last error.
 
