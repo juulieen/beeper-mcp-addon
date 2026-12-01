@@ -27,7 +27,7 @@ import { install } from "./install.js";
 import { convertVideo, videoProblems } from "./video.js";
 import { VERSION, updateNotice } from "./update.js";
 import { createClient } from "./listen.js";
-import { addWait, daemonSummary, ensureDaemon, notifyCli, publicWait, readWaits, removeWaits } from "./notify.js";
+import { addWait, daemonSummary, ensureDaemon, notifyCli, publicWait, readWaits, removeWaits, serviceInstalled } from "./notify.js";
 import { WORK_DIR, clip, parseAttachmentURI, safeFileName } from "./media.js";
 import { ME, type ApiMessage, type Participant, fileTime, isNoise, localTime, messageLine, outsideName, reactionsByPeople } from "./messages.js";
 
@@ -629,7 +629,9 @@ server.registerTool(
         ...(/^running/.test(notifier)
           ? {}
           : { warning: `The notifier did not start: the wait is saved but nothing will be sent until it runs. Ask the user to run: ${CLI_CMD} notify service install` }),
-        tip: `To keep it running after a reboot, the user can run once: ${CLI_CMD} notify service install`,
+        service: (await serviceInstalled())
+          ? "installed: the notifier starts at every login"
+          : `not installed: the notifier stops at logout or reboot (the wait is kept and resumes when it runs again). Tell the user they can make it start at every login by running once: ${CLI_CMD} notify service install`,
       });
     } catch (err) {
       return fail(err);
