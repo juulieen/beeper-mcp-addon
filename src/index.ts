@@ -604,8 +604,9 @@ server.registerTool(
       "Use it for long waits (a reply expected tonight or tomorrow) with a webhook that can wake an assistant " +
       "(a T3 Code webhook task, n8n, Home Assistant…); when woken, read the message with get_new_messages. " +
       "Nothing is missed while Beeper or the computer is off: the notifier catches up from `since` when it reconnects. " +
-      "Only https:// URLs, or http:// to localhost. The POST is signed (Standard Webhooks headers) only if the user has set a secret for that exact URL " +
-      "with the notify CLI (`notify secret set <url>`, never through you); a receiver that requires signed webhooks (Hermes Agent…) rejects it otherwise. " +
+      "Only https:// URLs, or http:// to localhost. The POST is signed (Standard Webhooks headers) only if a secret was set for that exact URL " +
+      `with the notify CLI; a receiver that requires signed webhooks (Hermes Agent…) rejects it otherwise. To set one up, run \`${CLI_CMD} notify secret help\` ` +
+      "(it shows how without the secret ever appearing in this conversation). " +
       "It sends data about the user's chats to that URL: confirm with the user first, naming the URL's site.",
     inputSchema: {
       chatID: z.string().describe("Chat to watch (chat ID or local chat ID)"),

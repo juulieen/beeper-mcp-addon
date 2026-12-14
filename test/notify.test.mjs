@@ -216,8 +216,19 @@ test("signing secrets: kept in the secret store, never listed, removed", async (
 });
 
 test("notify secret CLI: usage errors, no secret on the command line", () => {
-  assert.match(cli(["notify", "secret"], env).out, /Usage: notify secret set/);
+  const help = cli(["notify", "secret", "help"], env);
+  assert.equal(help.code, 0);
+  assert.match(help.out, /never print the secret/);
+  assert.match(help.out, /webhook_subscriptions\.json" <name> \| .* notify secret set <url>/);
+  assert.match(help.out, /printf %s "\$S" \| .* notify secret set <url>/);
+  assert.doesNotMatch(help.out, /--secret "\$S"/); // never a secret as a command argument
+  assert.equal(cli(["notify", "secret"], env).code, 0);
+  assert.equal(cli(["notify", "secret", "bogus"], env).code, 1);
   assert.match(cli(["notify", "secret", "set"], env).out, /Usage: notify secret set <url>/);
+  // Output read by a program or an assistant: a generated secret is never printed (nor saved).
+  const gen = cli(["notify", "secret", "set", "https://a.example/x", "--generate"], env);
+  assert.match(gen.out, /only works at a terminal/);
+  assert.doesNotMatch(gen.out, /whsec_/);
   assert.match(cli(["notify", "secret", "set", "http://evil.example/x"], env).out, /https/);
   assert.match(cli(["notify", "secret", "set", "https://a.example/x", "the-secret-itself"], env).out, /Usage/);
   assert.match(cli(["notify", "secret", "list"], env).out, /No signed URLs/);
