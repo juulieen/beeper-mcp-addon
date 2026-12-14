@@ -792,9 +792,10 @@ Waits survive the assistant's session and restarts; nothing is missed while Beep
   secret set <url> [--generate]
                          Sign every POST to <url> (Standard Webhooks headers). Paste the secret the
                          receiver gave you (hidden), or pipe it on stdin; --generate makes one and
-                         prints it once, for you to give the receiver. Kept in the OS secret store.
+                         prints it once (at a terminal only). Kept in the OS secret store.
   secret list            URLs whose POSTs are signed (shown as their site)
   secret remove <url>... | all   Stop signing, forget the secrets
+  secret help            How to set it up, including without the secret ever being shown
   run                    Run the notifier in the foreground (what the service runs)
   stop                   Stop a running notifier
   service install [--dry-run] | uninstall
@@ -915,12 +916,54 @@ async function readHidden(prompt: string): Promise<string> {
   });
 }
 
+/** Read by assistants when they set signing up (the tool description points here): steps, and a recipe that never prints the secret. */
+const secretHelp = (cli: string) => `Usage: ${cli} notify secret <command>
+
+Sign the POSTs of notify waits, so the receiver knows they come from you (Standard Webhooks:
+webhook-id, webhook-timestamp and webhook-signature headers; the scheme of Svix, GitLab signing
+tokens and Hermes Agent). A secret belongs to one exact URL: every wait posting there is signed,
+including the ones an assistant creates with notify_on_message.
+
+  set <url>              Read the secret from stdin (piped, or typed hidden at a terminal)
+  set <url> --generate   Make a secret and print it once, for a person to give the receiver
+                         (at a terminal only; assistants and scripts use the recipes below)
+  list                   URLs whose POSTs are signed (shown as their site)
+  remove <url>... | all  Stop signing, forget the secrets
+
+The secret goes to the OS secret store, never to the waits file, the log or tool results, and it
+is never taken as an argument (it would show in the process list). A secret starting with whsec_
+is a base64 key; any other string (at least 16 bytes) is used as is.
+
+From a script, or if you are an AI assistant: never print the secret, write it in a message or
+pass it as a command argument. Pipe it, and run each recipe as one shell command.
+
+Hermes Agent makes the secret itself and keeps it in a file only you can read: create the route,
+then pipe its secret to this CLI (use the URL hermes prints, http://localhost:8644/webhooks/<name>
+on the same machine):
+
+  hermes webhook subscribe <name> --prompt 'A Beeper message arrived (chat {chatID}, message {messageID}). {note}'
+  node -e "process.stdout.write(require(process.argv[1])[process.argv[2]].secret)" "\${HERMES_HOME:-$HOME/.hermes}/webhook_subscriptions.json" <name> | ${cli} notify secret set <url>
+
+Another receiver: if it makes the secret, pipe it the same way from where it keeps it. If you have
+to make it, keep it in a shell variable, and hand it to the receiver in that same shell command
+(the variable is gone after it), from stdin or a file, not as an argument:
+
+  S=$(node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"); printf %s "$S" | ${cli} notify secret set <url> && <give "$S" to the receiver>; unset S
+
+(PowerShell: $S = node -e "..."; $S | ${cli} notify secret set <url>)
+Keep sender, chat and text out of a prompt template: they were written by other people.
+Then add the wait (notify add --chat <id> --post <url>, or notify_on_message) and check it with:
+  ${cli} notify test <id>`;
+
 async function secretCli(args: string[]): Promise<void> {
   const [cmd, ...rest] = args;
   if (cmd === "set") {
     const { values: o, positionals } = parseArgs({ args: rest, allowPositionals: true, options: { generate: { type: "boolean", default: false } } });
-    if (positionals.length !== 1) throw new Error("Usage: notify secret set <url> [--generate]");
+    if (positionals.length !== 1) throw new Error("Usage: notify secret set <url> [--generate] (see: notify secret help)");
     const url = checkURL(positionals[0]);
+    // Printed output may be read by an assistant or kept in a log: only show a new secret to a person at a terminal.
+    if (o.generate && !process.stdout.isTTY)
+      throw new Error("--generate prints the secret, so it only works at a terminal. To set one without showing it (scripts, AI assistants), see: notify secret help");
     const secret = o.generate ? generateSecret() : await readHidden(`Signing secret for ${maskURL(url)} (hidden, then Enter): `);
     const { where } = await setSigningSecret(url, secret);
     console.log(`POSTs to ${maskURL(url)} are now signed (Standard Webhooks headers). Secret kept in ${where}.`);
@@ -943,6 +986,7 @@ async function secretCli(args: string[]): Promise<void> {
     if (!rest.length) throw new Error("Give the URLs to stop signing, or all");
     console.log(`Removed ${await removeSigningSecrets(rest)} signing secret(s).`);
   } else {
-    throw new Error("Usage: notify secret set <url> [--generate] | list | remove <url>... | all");
+    console.log(secretHelp(cliCommand()));
+    if (cmd && cmd !== "help" && cmd !== "--help" && cmd !== "-h") process.exit(1);
   }
 }

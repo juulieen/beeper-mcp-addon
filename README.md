@@ -256,8 +256,9 @@ The text is left out unless the wait has `--include-text`: the assistant you wak
 | `notify list [--json]` | Waits (URLs shown as their site) and the notifier's state |
 | `notify remove <id>… \| all` | Delete waits |
 | `notify test <id>` | Send a test event to a wait's target (signed, if its URL has a secret) |
-| `notify secret set <url> [--generate]` | Sign every POST to `<url>`: paste the receiver's secret when asked (hidden) or pipe it on stdin, never as an argument; `--generate` makes one and prints it once, for you to give the receiver |
+| `notify secret set <url> [--generate]` | Sign every POST to `<url>`: paste the receiver's secret when asked (hidden) or pipe it on stdin, never as an argument; `--generate` makes one and prints it once, for you to give the receiver (at a terminal only) |
 | `notify secret list` / `notify secret remove <url>… \| all` | URLs whose POSTs are signed (shown as their site) / stop signing and forget the secrets |
+| `notify secret help` | How to set it up, including a recipe that never shows the secret (for scripts and AI assistants) |
 | `notify service install` | Start the notifier at login: systemd user service on Linux; launchd agent on macOS and logon task on Windows (both experimental: not yet tried on a real machine). `--dry-run` shows the file. Run it again after updating |
 | `notify service uninstall` | Remove that service (waits are kept) |
 | `notify run` / `notify stop` | Run the notifier in the foreground / stop it |
@@ -274,16 +275,19 @@ Some receivers only accept signed webhooks, so that nobody else can trigger them
 
 The secret is kept in your system's secret store, like the token (or in a file readable only by you, in the same cases as the token), and never in `notify.json`, the waits list or a tool result. It is set from the CLI only: a wait created by the assistant with `notify_on_message` is signed without the assistant ever seeing the secret. If the notifier can't read a secret (a locked keyring, say), it doesn't send that POST unsigned: it reports the error in `notify list` and retries.
 
-**Hermes Agent.** Its webhook routes require a signature. With Hermes on the same machine (the [webhook adapter](https://github.com/NousResearch/hermes-agent/blob/main/apps/docs/content/en/user-guide/messaging/webhooks.mdx) enabled, default port 8644):
+**Hermes Agent.** Its webhook routes require a signature. With Hermes on the same machine (the [webhook adapter](https://github.com/NousResearch/hermes-agent/blob/main/apps/docs/content/en/user-guide/messaging/webhooks.mdx) enabled, default port 8644), let Hermes make the secret, then pipe it from the file where Hermes keeps it (readable only by you), so it is never shown or passed as an argument:
 
 ```bash
-npx -y beeper-mcp-addon notify secret set http://localhost:8644/webhooks/beeper --generate   # prints whsec_…
-hermes webhook subscribe beeper --secret 'whsec_…' --prompt 'A Beeper message arrived (chat {chatID}, message {messageID}). {note}'
+hermes webhook subscribe beeper --prompt 'A Beeper message arrived (chat {chatID}, message {messageID}). {note}'
+node -e "process.stdout.write(require(process.argv[1]).beeper.secret)" "${HERMES_HOME:-$HOME/.hermes}/webhook_subscriptions.json" \
+  | npx -y beeper-mcp-addon notify secret set http://localhost:8644/webhooks/beeper
 npx -y beeper-mcp-addon notify add --chat 22565 --post http://localhost:8644/webhooks/beeper   # or ask your assistant
 npx -y beeper-mcp-addon notify test <id>
 ```
 
 Keep the payload's other fields (`sender`, `chat`, `text`) out of the prompt template: they were written by other people.
+
+**Setting it up through your assistant.** The `notify_on_message` description points the assistant to `notify secret help`, which it reads only when it needs it. There it finds recipes that never print the secret: piped from where the receiver keeps it (Hermes), or made in a shell variable and piped to `notify secret set`, so only the commands appear in the conversation. For the same reason, `--generate` only prints a secret to a terminal, never to a program or an assistant reading the output.
 
 ## How it works
 
