@@ -27,7 +27,7 @@ import { install } from "./install.js";
 import { convertVideo, videoProblems } from "./video.js";
 import { VERSION, updateNotice } from "./update.js";
 import { createClient } from "./listen.js";
-import { addWait, daemonSummary, ensureDaemon, notifyCli, publicWait, readWaits, removeWaits, serviceInstalled } from "./notify.js";
+import { addWait, daemonSummary, ensureDaemon, notifyCli, publicWait, readSigned, readWaits, removeWaits, serviceInstalled } from "./notify.js";
 import { WORK_DIR, clip, parseAttachmentURI, safeFileName } from "./media.js";
 import { ME, type ApiMessage, type Participant, fileTime, isNoise, localTime, messageLine, outsideName, reactionsByPeople } from "./messages.js";
 
@@ -604,7 +604,9 @@ server.registerTool(
       "Use it for long waits (a reply expected tonight or tomorrow) with a webhook that can wake an assistant " +
       "(a T3 Code webhook task, n8n, Home Assistant…); when woken, read the message with get_new_messages. " +
       "Nothing is missed while Beeper or the computer is off: the notifier catches up from `since` when it reconnects. " +
-      "Only https:// URLs, or http:// to localhost. It sends data about the user's chats to that URL: confirm with the user first, naming the URL's site.",
+      "Only https:// URLs, or http:// to localhost. The POST is signed (Standard Webhooks headers) only if the user has set a secret for that exact URL " +
+      "with the notify CLI (`notify secret set <url>`, never through you); a receiver that requires signed webhooks (Hermes Agent…) rejects it otherwise. " +
+      "It sends data about the user's chats to that URL: confirm with the user first, naming the URL's site.",
     inputSchema: {
       chatID: z.string().describe("Chat to watch (chat ID or local chat ID)"),
       url: z.string().describe("Webhook to POST to: https://, or http:// to localhost"),
@@ -624,7 +626,7 @@ server.registerTool(
       const notifier = await ensureDaemon();
       return ok({
         status: "waiting",
-        wait: publicWait(w),
+        wait: publicWait(w, { signed: await readSigned() }),
         notifier,
         ...(/^running/.test(notifier)
           ? {}
@@ -651,7 +653,8 @@ server.registerTool(
   },
   async () => {
     try {
-      const waits = (await readWaits()).map(publicWait);
+      const signed = await readSigned();
+      const waits = (await readWaits()).map((w) => publicWait(w, { signed }));
       return ok({ notifier: await daemonSummary(), waits, ...(waits.length ? { note: DATA_NOTE } : {}) });
     } catch (err) {
       return fail(err);

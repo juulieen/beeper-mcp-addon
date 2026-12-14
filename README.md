@@ -89,6 +89,7 @@ Then connect once with `npx -y beeper-mcp-addon login`, or just use a tool: Beep
 - **The token stays in your system's secret store:** macOS Keychain, Windows DPAPI (encrypted for your user), or the Linux keyring (GNOME Keyring / KWallet via `secret-tool`). Without a keyring, it falls back to a file readable only by you — the same way Claude Code stores its own credentials on Linux. If a keyring shows up later, the token moves into it automatically and the file is deleted. It is never written to MCP client configs, and never passed on a command line.
 - **Everything is local.** The server only talks to Beeper Desktop on `localhost`, except the webhooks you set up with `notify` (below).
 - **Sending is explicit.** `send_file` and `notify_on_message` act on your behalf; keep your client's per-call approval on. Through MCP, a wait can only POST to an `https://` URL (or `http://` to `localhost`), and the message text isn't sent unless asked; only the `notify` CLI, run by you, can make a wait run a command.
+- **Webhook secrets never reach the assistant.** You set them with the `notify secret` CLI; they are kept in the same secret store as the token, and only the notifier reads them, to sign its POSTs (see [Signed webhooks](#signed-webhooks)).
 - **Access lasts 30 days.** Beeper's tokens expire after 30 days and can't be renewed in the background. Five days before, a tool result asks your assistant to tell you; after that, the next tool call opens Beeper so you approve access again (or run `login` yourself). A renewal asks for the same access level as before, never more: a read-only token is renewed read-only. `status` shows the expiry date.
 - `npx -y beeper-mcp-addon status` shows where the token lives and whether it's valid; `logout` revokes and deletes it.
 
@@ -116,7 +117,7 @@ There is no telemetry: the addon never reports usage or installs anywhere.
 |---|---|---|
 | `BEEPER_ACCESS_TOKEN` | token saved by `login` | Beeper Desktop API token; overrides the saved one |
 | `BEEPER_URL` | `http://localhost:23373` | Base URL of the Beeper Client API |
-| `BEEPER_TOKEN_FILE` | — | Force a plain token file instead of the system secret store |
+| `BEEPER_TOKEN_FILE` | — | Force plain files instead of the system secret store: the token at this path, and the `notify` webhook secrets in `webhook-secrets.json` next to it |
 | `BEEPER_DOWNLOAD_DIR` | `~/.cache/beeper-mcp-addon/downloads` on Linux, `<temp>/beeper-mcp-addon/downloads` elsewhere | Where downloads go when no `outputPath` (one file) or `outputDir` (a period, one subfolder per chat) is given |
 | `BEEPER_ADDON_NO_UPDATE_CHECK` | — | Set to `1` to never check for a new version |
 | `BEEPER_FFMPEG` | `ffmpeg` on `PATH` | ffmpeg used to fix videos before sending (ffprobe is looked up next to it) |
@@ -177,11 +178,11 @@ It's made for periodic checks ("anything new in the club's groups since this mor
 
 ### `notify_on_message`
 
-`chatID`, `url`, and optionally `from` (part of the sender's name or ID), `since` (ISO time, at most 7 days ago: also act on a message already received after it; default now), `once` (default `true`: done after the first message; `false` calls the URL for every message) and `includeText` (default `false`; only with `once: true`: forwarding the text of every message can only be set up with the `notify` CLI). Saves the wait and starts the background notifier if needed (see [Durable waits](#durable-waits-notify)). The `url` must be `https://`, or `http://` to `localhost`. Returns the wait, with its `id`, and the notifier's state.
+`chatID`, `url`, and optionally `from` (part of the sender's name or ID), `since` (ISO time, at most 7 days ago: also act on a message already received after it; default now), `once` (default `true`: done after the first message; `false` calls the URL for every message) and `includeText` (default `false`; only with `once: true`: forwarding the text of every message can only be set up with the `notify` CLI). Saves the wait and starts the background notifier if needed (see [Durable waits](#durable-waits-notify)). The `url` must be `https://`, or `http://` to `localhost`. The POST is signed if you have set a secret for that URL with `notify secret set` (see [Signed webhooks](#signed-webhooks)); the assistant can't set one. Returns the wait, with its `id` (and `signed: true` when signed), and the notifier's state.
 
 ### `list_notifications`
 
-No parameters. Returns the active waits (the webhook URL is shown as its site only) and whether the notifier runs, with its state (listening, waiting for Beeper, token refused…).
+No parameters. Returns the active waits (the webhook URL is shown as its site only, with `signed: true` when it has a signing secret) and whether the notifier runs, with its state (listening, waiting for Beeper, token refused…).
 
 ### `cancel_notification`
 
@@ -254,7 +255,9 @@ The text is left out unless the wait has `--include-text`: the assistant you wak
 | `notify add --chat <id> -- <command> [args…]` | Run a command instead; it gets the JSON in `$BEEPER_MESSAGE`, never on its command line. CLI only |
 | `notify list [--json]` | Waits (URLs shown as their site) and the notifier's state |
 | `notify remove <id>… \| all` | Delete waits |
-| `notify test <id>` | Send a test event to a wait's target |
+| `notify test <id>` | Send a test event to a wait's target (signed, if its URL has a secret) |
+| `notify secret set <url> [--generate]` | Sign every POST to `<url>`: paste the receiver's secret when asked (hidden) or pipe it on stdin, never as an argument; `--generate` makes one and prints it once, for you to give the receiver |
+| `notify secret list` / `notify secret remove <url>… \| all` | URLs whose POSTs are signed (shown as their site) / stop signing and forget the secrets |
 | `notify service install` | Start the notifier at login: systemd user service on Linux; launchd agent on macOS and logon task on Windows (both experimental: not yet tried on a real machine). `--dry-run` shows the file. Run it again after updating |
 | `notify service uninstall` | Remove that service (waits are kept) |
 | `notify run` / `notify stop` | Run the notifier in the foreground / stop it |
@@ -263,7 +266,24 @@ Without the service, `notify add` and `notify_on_message` start the notifier in 
 
 **Nothing is missed.** Each wait keeps the time of the last message it handled. Every time the notifier (re)connects to Beeper, after a restart, a sleep or Beeper being closed, it first reads each chat's history since then. A message is never delivered twice. If the URL fails, the notifier retries after 30 s, then less and less often (at most hourly), until it works or you remove the wait; `notify list` shows the last error.
 
-**Limits.** The notifier needs Beeper Desktop running and a valid token: when the token expires (30 days) it waits, and `notify list` says to run `login`. Up to 50 waits. Files: `notify.json` (the waits, readable only by you, since webhook URLs often contain a secret) and `notify.log`, in the config folder (`~/.config/beeper-mcp-addon` on Linux).
+**Limits.** The notifier needs Beeper Desktop running and a valid token: when the token expires (30 days) it waits, and `notify list` says to run `login`. Up to 50 waits. Files: `notify.json` (the waits, readable only by you, since webhook URLs often contain a secret) and `notify.log`, plus `webhook-secrets.json` when signing secrets fall back to a file, in the config folder (`~/.config/beeper-mcp-addon` on Linux).
+
+### Signed webhooks
+
+Some receivers only accept signed webhooks, so that nobody else can trigger them by POSTing to the URL. `notify secret set <url>` makes the notifier sign every POST to that exact URL with the [Standard Webhooks](https://www.standardwebhooks.com) headers (`webhook-id`, `webhook-timestamp`, `webhook-signature`), the scheme of Svix, GitLab signing tokens and Hermes Agent. A secret starting with `whsec_` is a base64 key, as in the spec; any other string is used as is. `webhook-id` is the same when a delivery is retried, so the receiver can drop a duplicate.
+
+The secret is kept in your system's secret store, like the token (or in a file readable only by you, in the same cases as the token), and never in `notify.json`, the waits list or a tool result. It is set from the CLI only: a wait created by the assistant with `notify_on_message` is signed without the assistant ever seeing the secret. If the notifier can't read a secret (a locked keyring, say), it doesn't send that POST unsigned: it reports the error in `notify list` and retries.
+
+**Hermes Agent.** Its webhook routes require a signature. With Hermes on the same machine (the [webhook adapter](https://github.com/NousResearch/hermes-agent/blob/main/apps/docs/content/en/user-guide/messaging/webhooks.mdx) enabled, default port 8644):
+
+```bash
+npx -y beeper-mcp-addon notify secret set http://localhost:8644/webhooks/beeper --generate   # prints whsec_…
+hermes webhook subscribe beeper --secret 'whsec_…' --prompt 'A Beeper message arrived (chat {chatID}, message {messageID}). {note}'
+npx -y beeper-mcp-addon notify add --chat 22565 --post http://localhost:8644/webhooks/beeper   # or ask your assistant
+npx -y beeper-mcp-addon notify test <id>
+```
+
+Keep the payload's other fields (`sender`, `chat`, `text`) out of the prompt template: they were written by other people.
 
 ## How it works
 
