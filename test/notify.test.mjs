@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { readFileSync, statSync } from "node:fs";
+import { createHmac } from "node:crypto";
 import { join } from "node:path";
 import { fakeHome, cli } from "./helpers.mjs";
 
@@ -10,6 +11,8 @@ const { home, env } = fakeHome();
 process.env.XDG_CONFIG_HOME = env.XDG_CONFIG_HOME;
 process.env.APPDATA = env.APPDATA;
 process.env.BEEPER_ADDON_NO_UPDATE_CHECK = "1";
+// Signing secrets go to the OS secret store: a test-only service name, never the user's.
+process.env.BEEPER_ADDON_TEST_SERVICE = env.BEEPER_ADDON_TEST_SERVICE = `beeper-mcp-addon-test-notify-${process.pid}`;
 const n = await import("../dist/notify.js");
 
 const chat = async (c) => ({ id: `!${c}:beeper.com`, localChatID: c, title: "Pierre" });
@@ -55,7 +58,9 @@ test("due: newer than since, same chat, never twice, oldest first", () => {
 });
 
 test("waits are saved privately, listed without their URL, and removed", async () => {
-  const w = await n.addWait({ chat: "22565", from: "Pierre", since: "2026-12-01T17:01:00Z", target: { post: "https://hooks.example.com/SECRET" }, createdBy: "mcp" }, chat);
+  // Through MCP, since can go back at most 7 days: relative to now, so the test doesn't expire.
+  const since = new Date(Date.now() - 3600_000).toISOString();
+  const w = await n.addWait({ chat: "22565", from: "Pierre", since, target: { post: "https://hooks.example.com/SECRET" }, createdBy: "mcp" }, chat);
   assert.equal(w.chatID, "!22565:beeper.com");
   assert.equal(w.once, true);
   if (process.platform !== "win32") assert.equal(statSync(n.WAITS_FILE).mode & 0o777, 0o600);
@@ -132,4 +137,88 @@ test("notify CLI: help, and errors before touching Beeper", () => {
   assert.match(cli(["notify", "add", "--post", "https://x.example"], env).out, /--chat is required/);
   assert.match(cli(["notify", "add", "--chat", "1"], env).out, /either --post/);
   assert.match(cli(["notify", "list"], env).out, /Notifier: not running/);
+});
+
+test("signatures follow Standard Webhooks (the spec's own example)", () => {
+  // https://github.com/standard-webhooks/standard-webhooks/blob/main/spec/standard-webhooks.md
+  const h = n.signatureHeaders("whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw", "msg_p5jXN8AQM9LWM0D4loKWxJek", '{"test": 2432232314}', 1614265330_000);
+  assert.deepEqual(h, {
+    "webhook-id": "msg_p5jXN8AQM9LWM0D4loKWxJek",
+    "webhook-timestamp": "1614265330",
+    "webhook-signature": "v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE=",
+  });
+  // A secret without whsec_ (Hermes Agent's generated ones, GitLab tokens) is the key as is.
+  assert.deepEqual(n.signingKey("plain-secret-of-hermes-1234"), Buffer.from("plain-secret-of-hermes-1234"));
+  assert.match(n.generateSecret(), /^whsec_[A-Za-z0-9+/]{43}=$/);
+});
+
+test("secrets: too short, spaces or bad base64 are refused", () => {
+  assert.throws(() => n.checkSecret(""), /No secret/);
+  assert.throws(() => n.checkSecret("short"), /too short/);
+  assert.throws(() => n.checkSecret("whsec_c2hvcnQ="), /too short/);
+  assert.throws(() => n.checkSecret("whsec_not base64!"), /spaces|base64/);
+  assert.throws(() => n.checkSecret("two words of a long secret"), /spaces/);
+  assert.equal(n.checkSecret("  a-long-enough-secret-value \n"), "a-long-enough-secret-value");
+});
+
+test("delivery IDs: the same for a retry, new for each message", () => {
+  assert.equal(n.deliveryID("w1", "42"), n.deliveryID("w1", "42"));
+  assert.notEqual(n.deliveryID("w1", "42"), n.deliveryID("w1", "43"));
+  assert.notEqual(n.deliveryID("w1", "42"), n.deliveryID("w2", "42"));
+  assert.match(n.deliveryID("w1", "$weird\nid"), /^msg_[0-9a-f]{32}$/);
+});
+
+test("a signed delivery carries headers the receiver can verify", async () => {
+  let got;
+  const srv = createServer((req, res) => {
+    let b = "";
+    req.on("data", (c) => (b += c));
+    req.on("end", () => ((got = { headers: req.headers, body: b }), res.end("ok")));
+  });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  const secret = "a-secret-the-receiver-gave-me";
+  try {
+    await n.deliver({ post: `http://127.0.0.1:${srv.address().port}/hook` }, { event: "test", text: "héllo" }, { secret, id: "msg_1" });
+  } finally {
+    srv.close();
+  }
+  const { "webhook-id": id, "webhook-timestamp": ts, "webhook-signature": sig } = got.headers;
+  assert.equal(id, "msg_1");
+  assert.ok(Math.abs(Date.now() / 1000 - Number(ts)) < 60);
+  const expected = createHmac("sha256", secret).update(`${id}.${ts}.${got.body}`).digest("base64");
+  assert.equal(sig, `v1,${expected}`);
+});
+
+test("signing secrets: kept in the secret store, never listed, removed", async () => {
+  const url = "https://hermes.example/webhooks/beeper";
+  const secret = "whsec_" + Buffer.alloc(32, 7).toString("base64");
+  const w = await n.addWait({ chat: "22565", target: { post: url }, createdBy: "mcp" }, chat);
+  const other = await n.addWait({ chat: "22565", target: { post: "https://other.example/x" }, createdBy: "mcp" }, chat);
+  try {
+    await assert.rejects(n.setSigningSecret("http://evil.example/x", secret), /https/);
+    await n.setSigningSecret(url, secret);
+    const signed = await n.readSigned();
+    assert.deepEqual(signed, [url]);
+    assert.equal(await n.signingSecretFor(url, signed), secret);
+    assert.equal(await n.signingSecretFor("https://other.example/x", signed), undefined);
+    const listed = (await n.readWaits()).map((x) => n.publicWait(x, { signed }));
+    assert.equal(listed.find((x) => x.id === w.id).signed, true);
+    assert.equal(listed.find((x) => x.id === other.id).signed, undefined);
+    assert.ok(!JSON.stringify(listed).includes(secret) && !readFileSync(n.WAITS_FILE, "utf8").includes(secret));
+    // Listed but unreadable (keyring locked, entry deleted): an error, never an unsigned POST.
+    await assert.rejects(n.signingSecretFor("https://listed-without-secret.example/x", ["https://listed-without-secret.example/x"]), /could not be read/);
+  } finally {
+    assert.equal(await n.removeSigningSecrets([url]), 1);
+    await n.removeWaits([w.id, other.id]);
+  }
+  assert.deepEqual(await n.readSigned(), []);
+  assert.equal(await n.signingSecretFor(url, [url]).catch(() => "gone"), "gone");
+});
+
+test("notify secret CLI: usage errors, no secret on the command line", () => {
+  assert.match(cli(["notify", "secret"], env).out, /Usage: notify secret set/);
+  assert.match(cli(["notify", "secret", "set"], env).out, /Usage: notify secret set <url>/);
+  assert.match(cli(["notify", "secret", "set", "http://evil.example/x"], env).out, /https/);
+  assert.match(cli(["notify", "secret", "set", "https://a.example/x", "the-secret-itself"], env).out, /Usage/);
+  assert.match(cli(["notify", "secret", "list"], env).out, /No signed URLs/);
 });

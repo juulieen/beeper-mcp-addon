@@ -11,9 +11,12 @@
  * message it handled, and every (re)connection first reads the chat's history since then.
  * The message text is not sent unless the wait asks for it: the woken assistant reads it itself,
  * through tools that frame it as data.
+ *
+ * A POST can be signed (Standard Webhooks) when the user has set a secret for its URL from the CLI
+ * (`notify secret set`). The secrets stay in the OS secret store: the assistant never sees them.
  */
 import { spawn, spawnSync } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHash, createHmac, randomBytes } from "node:crypto";
 import { closeSync, openSync, statSync, truncateSync } from "node:fs";
 import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir, platform } from "node:os";
@@ -22,12 +25,14 @@ import { parseArgs } from "node:util";
 import { getToken } from "./auth.js";
 import { createClient, type IncomingMessage, type RawMessage } from "./listen.js";
 import { clip } from "./media.js";
-import { CONFIG_DIR } from "./secret-store.js";
+import { backend, type Backend, CONFIG_DIR, deleteSecret, describe, readSecret, saveSecret, WEBHOOK_SECRETS_ENTRY } from "./secret-store.js";
 import { VERSION } from "./update.js";
 
 export const WAITS_FILE = join(CONFIG_DIR, "notify.json");
 const STATUS_FILE = join(CONFIG_DIR, "notify-status.json");
 const LOCK_DIR = join(CONFIG_DIR, "notify.lock");
+/** A separate lock for the signing secrets: the OS store may wait on an unlock prompt, which must not block the waits file. */
+const SECRETS_LOCK_DIR = join(CONFIG_DIR, "notify-secrets.lock");
 export const LOG_FILE = join(CONFIG_DIR, "notify.log");
 export const MAX_WAITS = 50;
 const MCP_MAX_BACK_MS = 7 * 24 * 3600_000;
@@ -55,7 +60,8 @@ export type Wait = {
   lastError?: string;
   failures?: number;
 };
-type Store = { waits: Wait[] };
+/** `signed`: URLs that have a signing secret (the secrets themselves are in the OS secret store). */
+type Store = { waits: Wait[]; signed?: string[] };
 
 export type DaemonStatus = {
   pid: number;
@@ -102,25 +108,25 @@ export const describeTarget = (t: Target) => ("post" in t ? `POST ${maskURL(t.po
 // ---------------------------------------------------------------------------------------------
 // The waits file (0600), shared by the CLI, the MCP server and the notifier: every change takes a lock.
 
-async function withLock<T>(fn: () => Promise<T>): Promise<T> {
+async function withLock<T>(fn: () => Promise<T>, lockDir = LOCK_DIR): Promise<T> {
   await mkdir(CONFIG_DIR, { recursive: true, mode: 0o700 });
   const start = Date.now();
   for (;;) {
     try {
-      await mkdir(LOCK_DIR);
+      await mkdir(lockDir);
       break;
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
-      const age = Date.now() - (await stat(LOCK_DIR).then((s) => +s.mtime, () => Date.now()));
-      if (age > 10_000) await rm(LOCK_DIR, { recursive: true, force: true }); // left by a crashed process
-      else if (Date.now() - start > 10_000) throw new Error(`The waits file is locked (${LOCK_DIR}).`);
+      const age = Date.now() - (await stat(lockDir).then((s) => +s.mtime, () => Date.now()));
+      if (age > 10_000) await rm(lockDir, { recursive: true, force: true }); // left by a crashed process
+      else if (Date.now() - start > 10_000) throw new Error(`${lockDir === LOCK_DIR ? "The waits file" : "The signing secrets"} is locked (${lockDir}).`);
       else await sleep(25 + Math.random() * 50);
     }
   }
   try {
     return await fn();
   } finally {
-    await rm(LOCK_DIR, { recursive: true, force: true });
+    await rm(lockDir, { recursive: true, force: true });
   }
 }
 
@@ -134,7 +140,10 @@ async function readStore(): Promise<Store> {
   }
   try {
     const s = JSON.parse(raw) as Store;
-    return { waits: Array.isArray(s.waits) ? s.waits : [] };
+    return {
+      waits: Array.isArray(s.waits) ? s.waits : [],
+      signed: Array.isArray(s.signed) ? s.signed.filter((u): u is string => typeof u === "string") : [],
+    };
   } catch {
     // Never overwrite a file we can't read: the user may want to fix it.
     throw new Error(`${WAITS_FILE} is not valid JSON: fix or delete it.`);
@@ -148,6 +157,8 @@ async function writeStore(s: Store): Promise<void> {
 }
 
 export const readWaits = async () => (await readStore()).waits;
+/** URLs whose POSTs are signed. */
+export const readSigned = async () => (await readStore()).signed ?? [];
 
 async function updateStore<T>(fn: (s: Store) => T): Promise<T> {
   return withLock(async () => {
@@ -220,8 +231,11 @@ export async function removeWaits(ids: string[]): Promise<number> {
   });
 }
 
+const isSigned = (t: Target, signed: string[]) => "post" in t && signed.includes(t.post);
+
 /** What `list` shows: the target masked, never the full URL or the delivered IDs. */
-export const publicWait = (w: Wait) => ({
+/** `opts` is an object, not a list, so that `waits.map(publicWait)` (which passes the index) stays safe. */
+export const publicWait = (w: Wait, { signed = [] }: { signed?: string[] } = {}) => ({
   id: w.id,
   chatID: w.localChatID ?? w.chatID,
   ...(w.chat ? { chat: w.chat } : {}),
@@ -231,6 +245,7 @@ export const publicWait = (w: Wait) => ({
   ...(w.includeText ? { includeText: true } : {}),
   ...(w.includeOwn ? { includeOwn: true } : {}),
   target: describeTarget(w.target),
+  ...(isSigned(w.target, signed) ? { signed: true } : {}),
   createdBy: w.createdBy,
   ...(w.lastDelivery ? { lastDelivery: w.lastDelivery } : {}),
   ...(w.lastError ? { lastError: w.lastError, failures: w.failures } : {}),
@@ -267,12 +282,117 @@ export function due(w: Wait, ms: IncomingMessage[]): IncomingMessage[] {
     .sort((a, b) => (a.time ?? "").localeCompare(b.time ?? ""));
 }
 
-export async function deliver(target: Target, body: object): Promise<void> {
+// ---------------------------------------------------------------------------------------------
+// Signing: Standard Webhooks (https://www.standardwebhooks.com), the scheme of Svix, GitLab signing
+// tokens and Hermes Agent's generic routes. Signed content is "{id}.{timestamp}.{body}".
+
+const MIN_SECRET_BYTES = 16;
+
+/** The HMAC key: after `whsec_` comes base64 (the spec, Svix); any other secret is used as is (Hermes Agent, GitLab). */
+export function signingKey(secret: string): Buffer {
+  if (!secret.startsWith("whsec_")) return Buffer.from(secret, "utf8");
+  const b64 = secret.slice("whsec_".length);
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(b64)) throw new Error("After whsec_, the secret must be base64.");
+  return Buffer.from(b64, "base64");
+}
+
+export function checkSecret(raw: string): string {
+  const secret = raw.trim();
+  if (!secret) throw new Error("No secret given.");
+  if (/\s/.test(secret)) throw new Error("The secret must not contain spaces or line breaks.");
+  if (signingKey(secret).length < MIN_SECRET_BYTES) throw new Error(`The secret is too short (at least ${MIN_SECRET_BYTES} bytes).`);
+  return secret;
+}
+
+/** A new secret to give the receiver: 32 random bytes, in the spec's `whsec_` form. */
+export const generateSecret = () => `whsec_${randomBytes(32).toString("base64")}`;
+
+/** Headers of one delivery attempt: `id` stays the same across retries, the timestamp is the attempt's. */
+export function signatureHeaders(secret: string, id: string, body: string, now = Date.now()): Record<string, string> {
+  const timestamp = String(Math.floor(now / 1000));
+  const mac = createHmac("sha256", signingKey(secret)).update(`${id}.${timestamp}.${body}`).digest("base64");
+  return { "webhook-id": id, "webhook-timestamp": timestamp, "webhook-signature": `v1,${mac}` };
+}
+
+/** Same wait and message → same ID, so the receiver can drop a retry of a delivery it already handled. */
+export const deliveryID = (waitID: string, messageID: string) =>
+  `msg_${createHash("sha256").update(`${waitID}\n${messageID}`).digest("hex").slice(0, 32)}`;
+
+async function readSecrets(): Promise<Record<string, string>> {
+  const raw = await readSecret(WEBHOOK_SECRETS_ENTRY);
+  if (!raw) return {};
+  try {
+    const all = JSON.parse(raw) as unknown;
+    return all && typeof all === "object" && !Array.isArray(all) ? (all as Record<string, string>) : {};
+  } catch {
+    throw new Error(`The webhook secrets in ${describe(await backend(), WEBHOOK_SECRETS_ENTRY)} are not valid JSON.`);
+  }
+}
+
+/** Saves the secret for `url` (CLI only: it must never pass through the assistant). */
+export async function setSigningSecret(url: string, secret: string): Promise<{ url: string; where: string }> {
+  const u = checkURL(url);
+  const s = checkSecret(secret);
+  // Under the secrets lock, so two `secret set` at once can't drop each other's secret. The waits
+  // file takes its own short lock, after the secret is saved: a URL is listed only once it has one.
+  return withLock(async () => {
+    const all = await readSecrets();
+    all[u] = s;
+    const where: Backend = await saveSecret(JSON.stringify(all), WEBHOOK_SECRETS_ENTRY);
+    await updateStore((st) => {
+      st.signed = [...new Set([...(st.signed ?? []), u])];
+    });
+    return { url: u, where: describe(where, WEBHOOK_SECRETS_ENTRY) };
+  }, SECRETS_LOCK_DIR);
+}
+
+/** Stops signing these URLs ("all" for every one) and forgets their secrets; returns how many. */
+export async function removeSigningSecrets(urls: string[]): Promise<number> {
+  const norm = (u: string) => {
+    try {
+      return checkURL(u);
+    } catch {
+      return u;
+    }
+  };
+  const drop = urls.includes("all") ? undefined : new Set(urls.map(norm));
+  return withLock(async () => {
+    // The list first: a URL that is no longer listed is sent unsigned, never failed for a missing secret.
+    const removed = await updateStore((st) => {
+      const before = st.signed ?? [];
+      st.signed = drop ? before.filter((u) => !drop.has(u)) : [];
+      return before.length - st.signed.length;
+    });
+    const all = await readSecrets();
+    for (const u of Object.keys(all)) if (!drop || drop.has(u)) delete all[u];
+    if (Object.keys(all).length) await saveSecret(JSON.stringify(all), WEBHOOK_SECRETS_ENTRY);
+    else await deleteSecret(WEBHOOK_SECRETS_ENTRY);
+    return removed;
+  }, SECRETS_LOCK_DIR);
+}
+
+/** The secret to sign a POST to `url` with, if the user set one. A listed URL whose secret can't be read is an error, not an unsigned POST. */
+export async function signingSecretFor(url: string, signed: string[]): Promise<string | undefined> {
+  if (!signed.includes(url)) return undefined;
+  const secret = (await readSecrets())[url];
+  if (!secret)
+    throw new Error(
+      `The signing secret for ${maskURL(url)} could not be read from ${describe(await backend(), WEBHOOK_SECRETS_ENTRY)} (keyring locked?). ` +
+        "Unlock it, or set the secret again with: notify secret set <url>",
+    );
+  return secret;
+}
+
+export async function deliver(target: Target, body: object, sign?: { secret: string; id: string }): Promise<void> {
   const json = JSON.stringify(body);
   if ("post" in target) {
     const res = await fetch(target.post, {
       method: "POST",
-      headers: { "Content-Type": "application/json", "User-Agent": `beeper-mcp-addon/${VERSION}` },
+      headers: {
+        "Content-Type": "application/json",
+        "User-Agent": `beeper-mcp-addon/${VERSION}`,
+        ...(sign ? signatureHeaders(sign.secret, sign.id, json) : {}),
+      },
       body: json,
       redirect: "error", // a redirect could lead to plain http or another host
       signal: AbortSignal.timeout(15_000),
@@ -409,10 +529,12 @@ export async function runDaemon(log: (msg: string) => void = (m) => console.erro
   async function deliverAll(id: string, messages: IncomingMessage[]) {
     for (const m of messages) {
       for (let attempt = 0; ; attempt++) {
-        const w = (await readWaits()).find((x) => x.id === id);
+        const store = await readStore();
+        const w = store.waits.find((x) => x.id === id);
         if (!w || !due(w, [m]).length) break; // removed, or already handled
         try {
-          await deliver(w.target, payload(w, m));
+          const secret = "post" in w.target ? await signingSecretFor(w.target.post, store.signed ?? []) : undefined;
+          await deliver(w.target, payload(w, m), secret ? { secret, id: deliveryID(w.id, m.messageID) } : undefined);
           await updateStore((s) => {
             const x = s.waits.find((y) => y.id === id);
             if (!x) return;
@@ -667,6 +789,12 @@ Waits survive the assistant's session and restarts; nothing is missed while Beep
   list [--json]          Show waits and whether the notifier runs
   remove <id>... | all   Delete waits
   test <id>              Send a test event to a wait's target
+  secret set <url> [--generate]
+                         Sign every POST to <url> (Standard Webhooks headers). Paste the secret the
+                         receiver gave you (hidden), or pipe it on stdin; --generate makes one and
+                         prints it once, for you to give the receiver. Kept in the OS secret store.
+  secret list            URLs whose POSTs are signed (shown as their site)
+  secret remove <url>... | all   Stop signing, forget the secrets
   run                    Run the notifier in the foreground (what the service runs)
   stop                   Stop a running notifier
   service install [--dry-run] | uninstall
@@ -713,14 +841,15 @@ export async function notifyCli(argv: string[]): Promise<void> {
     console.log(`Notifier: ${await ensureDaemon()}`);
     for (const line of await afterAddHint(w.once)) console.log(line);
   } else if (sub === "list") {
-    const waits = (await readWaits()).map(publicWait);
+    const signed = await readSigned();
+    const waits = (await readWaits()).map((w) => publicWait(w, { signed }));
     const daemon = await daemonSummary();
     if (rest.includes("--json")) console.log(JSON.stringify({ notifier: daemon, waits }, null, 2));
     else {
       console.log(`Notifier: ${daemon}`);
       if (!waits.length) console.log("No waits.");
       for (const w of waits) {
-        console.log(`${w.id}  ${w.chat ?? w.chatID}${w.from ? ` from "${w.from}"` : ""}  since ${w.since}  ${w.once ? "once" : "every message"}  → ${w.target}`);
+        console.log(`${w.id}  ${w.chat ?? w.chatID}${w.from ? ` from "${w.from}"` : ""}  since ${w.since}  ${w.once ? "once" : "every message"}  → ${w.target}${w.signed ? " (signed)" : ""}`);
         if (w.lastError) console.log(`         last error (${w.failures}×): ${w.lastError}`);
       }
     }
@@ -728,10 +857,18 @@ export async function notifyCli(argv: string[]): Promise<void> {
     if (!rest.length) throw new Error("Give the IDs to remove, or all");
     console.log(`Removed ${await removeWaits(rest)} wait(s).`);
   } else if (sub === "test") {
-    const w = (await readWaits()).find((x) => x.id === rest[0]);
+    const store = await readStore();
+    const w = store.waits.find((x) => x.id === rest[0]);
     if (!w) throw new Error(`No wait ${rest[0] ?? ""}`);
-    await deliver(w.target, { event: "test", waitID: w.id, chatID: w.localChatID ?? w.chatID, note: "Test event from beeper-mcp-addon notify test: no message arrived." });
-    console.log(`Test event delivered (${describeTarget(w.target)}).`);
+    const secret = "post" in w.target ? await signingSecretFor(w.target.post, store.signed ?? []) : undefined;
+    await deliver(
+      w.target,
+      { event: "test", waitID: w.id, chatID: w.localChatID ?? w.chatID, note: "Test event from beeper-mcp-addon notify test: no message arrived." },
+      secret ? { secret, id: `msg_test_${randomBytes(8).toString("hex")}` } : undefined,
+    );
+    console.log(`Test event delivered (${describeTarget(w.target)}${secret ? ", signed" : ""}).`);
+  } else if (sub === "secret") {
+    await secretCli(rest);
   } else if (sub === "run") {
     await runDaemon();
   } else if (sub === "stop") {
@@ -743,5 +880,69 @@ export async function notifyCli(argv: string[]): Promise<void> {
   } else {
     console.log(HELP);
     if (sub && sub !== "help" && sub !== "--help" && sub !== "-h") process.exit(1);
+  }
+}
+
+/** Reads a secret: hidden typing at a terminal, else all of stdin. Never from the command line (it would show in the process list). */
+async function readHidden(prompt: string): Promise<string> {
+  const stdin = process.stdin;
+  if (!stdin.isTTY) {
+    let data = "";
+    for await (const chunk of stdin) data += chunk;
+    return data;
+  }
+  process.stderr.write(prompt);
+  stdin.setRawMode(true);
+  stdin.setEncoding("utf8");
+  stdin.resume();
+  return new Promise((resolve, reject) => {
+    let value = "";
+    const done = () => {
+      stdin.off("data", onData);
+      stdin.setRawMode(false);
+      stdin.pause();
+      process.stderr.write("\n");
+    };
+    const onData = (chunk: string) => {
+      for (const ch of chunk) {
+        if (ch === "\r" || ch === "\n") return done(), resolve(value);
+        if (ch === "\u0003" || ch === "\u0004") return done(), reject(new Error("Cancelled."));
+        if (ch === "\u007f" || ch === "\b") value = value.slice(0, -1);
+        else value += ch;
+      }
+    };
+    stdin.on("data", onData);
+  });
+}
+
+async function secretCli(args: string[]): Promise<void> {
+  const [cmd, ...rest] = args;
+  if (cmd === "set") {
+    const { values: o, positionals } = parseArgs({ args: rest, allowPositionals: true, options: { generate: { type: "boolean", default: false } } });
+    if (positionals.length !== 1) throw new Error("Usage: notify secret set <url> [--generate]");
+    const url = checkURL(positionals[0]);
+    const secret = o.generate ? generateSecret() : await readHidden(`Signing secret for ${maskURL(url)} (hidden, then Enter): `);
+    const { where } = await setSigningSecret(url, secret);
+    console.log(`POSTs to ${maskURL(url)} are now signed (Standard Webhooks headers). Secret kept in ${where}.`);
+    if (o.generate) {
+      console.log(`Give the receiver this secret (shown only now):\n\n  ${secret}\n`);
+      console.log("For Hermes Agent: hermes webhook subscribe <name> --secret <that secret>");
+    }
+    const signed = await readSigned();
+    const waits = (await readWaits()).filter((w) => isSigned(w.target, signed));
+    if (waits.length) console.log(`Already used by ${waits.length} wait(s): ${waits.map((w) => w.id).join(", ")}. Try one with: notify test <id>`);
+  } else if (cmd === "list") {
+    const signed = await readSigned();
+    if (!signed.length) console.log("No signed URLs.");
+    const waits = await readWaits();
+    for (const u of signed) {
+      const users = waits.filter((w) => "post" in w.target && w.target.post === u).map((w) => w.id);
+      console.log(`${maskURL(u)}${users.length ? `  used by ${users.join(", ")}` : ""}`);
+    }
+  } else if (cmd === "remove") {
+    if (!rest.length) throw new Error("Give the URLs to stop signing, or all");
+    console.log(`Removed ${await removeSigningSecrets(rest)} signing secret(s).`);
+  } else {
+    throw new Error("Usage: notify secret set <url> [--generate] | list | remove <url>... | all");
   }
 }

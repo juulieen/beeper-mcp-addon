@@ -27,6 +27,17 @@ export const CONFIG_DIR =
 export const TOKEN_FILE = process.env.BEEPER_TOKEN_FILE ?? join(CONFIG_DIR, "token.json");
 const DPAPI_FILE = join(CONFIG_DIR, "token.dpapi");
 
+/** One secret kept in the store: its keyring account, its fallback file and its DPAPI file (Windows). */
+export type SecretEntry = { account: string; label: string; file: string; dpapiFile: string };
+export const TOKEN_ENTRY: SecretEntry = { account: ACCOUNT, label: "Beeper token (beeper-mcp-addon)", file: TOKEN_FILE, dpapiFile: DPAPI_FILE };
+/** The webhook signing secrets of `notify`, all in one JSON value (URL → secret). */
+export const WEBHOOK_SECRETS_ENTRY: SecretEntry = {
+  account: "webhook-signing-secrets",
+  label: "Webhook signing secrets (beeper-mcp-addon)",
+  file: join(process.env.BEEPER_TOKEN_FILE ? dirname(process.env.BEEPER_TOKEN_FILE) : CONFIG_DIR, "webhook-secrets.json"),
+  dpapiFile: join(CONFIG_DIR, "webhook-secrets.dpapi"),
+};
+
 export type Backend = "macos-keychain" | "windows-dpapi" | "secret-service" | "file";
 
 function run(
@@ -92,75 +103,75 @@ function fromKeychain(out: string): string {
   return v;
 }
 
-export async function saveSecret(value: string): Promise<Backend> {
+export async function saveSecret(value: string, e: SecretEntry = TOKEN_ENTRY): Promise<Backend> {
   const b = await backend();
   lastError = undefined;
   if (b === "macos-keychain") {
     // `security -i` reads commands from stdin: the token never appears in argv.
     const escaped = value.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
-    const r = await run("security", ["-i"], `add-generic-password -U -s "${SERVICE}" -a "${ACCOUNT}" -w "${escaped}"\n`);
+    const r = await run("security", ["-i"], `add-generic-password -U -s "${SERVICE}" -a "${e.account}" -w "${escaped}"\n`);
     if (r.code === 0 && !/error/i.test(r.stderr)) return b;
     lastError = r.stderr.trim() || `security exited with ${r.code}`;
   } else if (b === "windows-dpapi") {
     await mkdir(CONFIG_DIR, { recursive: true });
     const r = await powershell(
       `$s = [Console]::In.ReadToEnd() | ConvertTo-SecureString -AsPlainText -Force; ` +
-        `ConvertFrom-SecureString $s | Set-Content -NoNewline -Path ${psQuote(DPAPI_FILE)}`,
+        `ConvertFrom-SecureString $s | Set-Content -NoNewline -Path ${psQuote(e.dpapiFile)}`,
       value,
     );
     if (r.code === 0) return b;
     lastError = r.stderr.trim() || `powershell exited with ${r.code}`;
   } else if (b === "secret-service") {
-    const r = await run("secret-tool", ["store", "--label=Beeper token (beeper-mcp-addon)", "service", SERVICE, "account", ACCOUNT], value);
+    const r = await run("secret-tool", ["store", `--label=${e.label}`, "service", SERVICE, "account", e.account], value);
     if (r.code === 0) return b;
     lastError = r.stderr.trim() || `secret-tool exited with ${r.code}`;
   }
   // Fallback: owner-only file.
-  await mkdir(dirname(TOKEN_FILE), { recursive: true, mode: 0o700 });
-  await writeFile(TOKEN_FILE, value, { mode: 0o600 });
-  await chmod(TOKEN_FILE, 0o600).catch(() => {});
+  await mkdir(dirname(e.file), { recursive: true, mode: 0o700 });
+  await writeFile(e.file, value, { mode: 0o600 });
+  await chmod(e.file, 0o600).catch(() => {});
   return "file";
 }
 
-export async function readSecret(): Promise<string | undefined> {
+export async function readSecret(e: SecretEntry = TOKEN_ENTRY): Promise<string | undefined> {
   const b = await backend();
   if (b === "macos-keychain") {
-    const r = await run("security", ["find-generic-password", "-s", SERVICE, "-a", ACCOUNT, "-w"]);
+    const r = await run("security", ["find-generic-password", "-s", SERVICE, "-a", e.account, "-w"]);
     if (r.code === 0 && r.stdout.trim()) return fromKeychain(r.stdout);
   } else if (b === "windows-dpapi") {
     const r = await powershell(
-      `if (Test-Path ${psQuote(DPAPI_FILE)}) { $s = Get-Content -Raw ${psQuote(DPAPI_FILE)} | ConvertTo-SecureString; ` +
+      `if (Test-Path ${psQuote(e.dpapiFile)}) { $s = Get-Content -Raw ${psQuote(e.dpapiFile)} | ConvertTo-SecureString; ` +
         `[Runtime.InteropServices.Marshal]::PtrToStringBSTR([Runtime.InteropServices.Marshal]::SecureStringToBSTR($s)) }`,
     );
     if (r.code === 0 && r.stdout.trim()) return r.stdout.trim();
   } else if (b === "secret-service") {
-    const r = await run("secret-tool", ["lookup", "service", SERVICE, "account", ACCOUNT]);
+    const r = await run("secret-tool", ["lookup", "service", SERVICE, "account", e.account]);
     if (r.code === 0 && r.stdout.trim()) return r.stdout.trim();
   }
   let fromFile: string | undefined;
   try {
-    fromFile = (await readFile(TOKEN_FILE, "utf8")).trim() || undefined;
+    fromFile = (await readFile(e.file, "utf8")).trim() || undefined;
   } catch {
     return undefined;
   }
   // A keyring became available since the token was saved to a file: move it there.
-  if (fromFile && b !== "file" && (await saveSecret(fromFile)) !== "file") await rm(TOKEN_FILE, { force: true });
+  if (fromFile && b !== "file" && (await saveSecret(fromFile, e)) !== "file") await rm(e.file, { force: true });
   return fromFile;
 }
 
-export async function deleteSecret(): Promise<void> {
+export async function deleteSecret(e: SecretEntry = TOKEN_ENTRY): Promise<void> {
   const b = await backend();
-  if (b === "macos-keychain") await run("security", ["delete-generic-password", "-s", SERVICE, "-a", ACCOUNT]);
-  else if (b === "windows-dpapi") await rm(DPAPI_FILE, { force: true });
-  else if (b === "secret-service") await run("secret-tool", ["clear", "service", SERVICE, "account", ACCOUNT]);
-  await rm(TOKEN_FILE, { force: true });
+  if (b === "macos-keychain") await run("security", ["delete-generic-password", "-s", SERVICE, "-a", e.account]);
+  else if (b === "windows-dpapi") await rm(e.dpapiFile, { force: true });
+  else if (b === "secret-service") await run("secret-tool", ["clear", "service", SERVICE, "account", e.account]);
+  await rm(e.file, { force: true });
 }
 
-export function describe(b: Backend): string {
+export function describe(b: Backend, e: SecretEntry = TOKEN_ENTRY): string {
   return {
     "macos-keychain": `macOS Keychain (service "${SERVICE}")`,
-    "windows-dpapi": `${DPAPI_FILE}, encrypted for Windows user ${userInfo().username}`,
+    "windows-dpapi": `${e.dpapiFile}, encrypted for Windows user ${userInfo().username}`,
     "secret-service": `system keyring (service "${SERVICE}")`,
-    file: `${TOKEN_FILE} (readable only by you)`,
+    file: `${e.file} (readable only by you)`,
   }[b];
 }
