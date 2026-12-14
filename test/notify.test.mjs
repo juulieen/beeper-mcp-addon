@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { readFileSync, statSync } from "node:fs";
+import { readFileSync, statSync, writeFileSync } from "node:fs";
 import { createHmac } from "node:crypto";
 import { join } from "node:path";
 import { fakeHome, cli } from "./helpers.mjs";
@@ -158,6 +158,10 @@ test("secrets: too short, spaces or bad base64 are refused", () => {
   assert.throws(() => n.checkSecret("whsec_c2hvcnQ="), /too short/);
   assert.throws(() => n.checkSecret("whsec_not base64!"), /spaces|base64/);
   assert.throws(() => n.checkSecret("two words of a long secret"), /spaces/);
+  // A stray arrow key or escape typed at the hidden prompt, or non-ASCII text, never becomes part of the key.
+  assert.throws(() => n.checkSecret("abcdefghijklmnop\x1b[A"), /printable ASCII/);
+  assert.throws(() => n.checkSecret("abcdefghijklmnopé"), /printable ASCII/);
+  assert.ok(n.checkSecret('a"quote\\back$lash`tick!1234'));
   assert.equal(n.checkSecret("  a-long-enough-secret-value \n"), "a-long-enough-secret-value");
 });
 
@@ -189,26 +193,40 @@ test("a signed delivery carries headers the receiver can verify", async () => {
   assert.equal(sig, `v1,${expected}`);
 });
 
-test("signing secrets: kept in the secret store, never listed, removed", async () => {
+test("signing secrets: one entry per URL in the secret store, never listed, removed", async () => {
   const url = "https://hermes.example/webhooks/beeper";
+  const url2 = "https://other.example/x";
   const secret = "whsec_" + Buffer.alloc(32, 7).toString("base64");
+  const secret2 = 'raw-"secret"\\with-quotes-1234';
   const w = await n.addWait({ chat: "22565", target: { post: url }, createdBy: "mcp" }, chat);
-  const other = await n.addWait({ chat: "22565", target: { post: "https://other.example/x" }, createdBy: "mcp" }, chat);
+  const other = await n.addWait({ chat: "22565", target: { post: "https://unsigned.example/x" }, createdBy: "mcp" }, chat);
   try {
     await assert.rejects(n.setSigningSecret("http://evil.example/x", secret), /https/);
     await n.setSigningSecret(url, secret);
-    const signed = await n.readSigned();
-    assert.deepEqual(signed, [url]);
+    await n.setSigningSecret(url2, secret2);
+    let signed = await n.readSigned();
+    assert.deepEqual(signed.sort(), [url, url2].sort());
     assert.equal(await n.signingSecretFor(url, signed), secret);
-    assert.equal(await n.signingSecretFor("https://other.example/x", signed), undefined);
+    assert.equal(await n.signingSecretFor(url2, signed), secret2);
+    assert.equal(await n.signingSecretFor("https://unsigned.example/x", signed), undefined);
     const listed = (await n.readWaits()).map((x) => n.publicWait(x, { signed }));
     assert.equal(listed.find((x) => x.id === w.id).signed, true);
     assert.equal(listed.find((x) => x.id === other.id).signed, undefined);
-    assert.ok(!JSON.stringify(listed).includes(secret) && !readFileSync(n.WAITS_FILE, "utf8").includes(secret));
-    // Listed but unreadable (keyring locked, entry deleted): an error, never an unsigned POST.
-    await assert.rejects(n.signingSecretFor("https://listed-without-secret.example/x", ["https://listed-without-secret.example/x"]), /could not be read/);
+    for (const text of [JSON.stringify(listed), readFileSync(n.WAITS_FILE, "utf8"), readFileSync(n.SIGNED_FILE, "utf8")]) {
+      assert.ok(!text.includes(secret) && !text.includes(secret2));
+    }
+    // A version that predates signing rewrites notify.json with only the waits: the signed list survives.
+    writeFileSync(n.WAITS_FILE, JSON.stringify({ waits: JSON.parse(readFileSync(n.WAITS_FILE, "utf8")).waits }));
+    assert.deepEqual((await n.readSigned()).sort(), [url, url2].sort());
+    // Removing one URL leaves the other's secret alone.
+    assert.equal(await n.removeSigningSecrets([url2]), 1);
+    signed = await n.readSigned();
+    assert.deepEqual(signed, [url]);
+    assert.equal(await n.signingSecretFor(url, signed), secret);
+    // Listed but missing (deleted from the keyring): an error, never an unsigned POST.
+    await assert.rejects(n.signingSecretFor("https://listed-without-secret.example/x", ["https://listed-without-secret.example/x"]), /missing/);
   } finally {
-    assert.equal(await n.removeSigningSecrets([url]), 1);
+    await n.removeSigningSecrets(["all"]);
     await n.removeWaits([w.id, other.id]);
   }
   assert.deepEqual(await n.readSigned(), []);
@@ -220,16 +238,92 @@ test("notify secret CLI: usage errors, no secret on the command line", () => {
   assert.equal(help.code, 0);
   assert.match(help.out, /never print the secret/);
   assert.match(help.out, /webhook_subscriptions\.json" <name> \| .* notify secret set <url>/);
+  assert.match(help.out, /hermes webhook subscribe <name> --prompt .*\| grep -iv secret/);
+  assert.match(help.out, /catch\{console\.error\('No secret for route '/); // a malformed file never echoes its content
   assert.match(help.out, /printf %s "\$S" \| .* notify secret set <url>/);
-  assert.doesNotMatch(help.out, /--secret "\$S"/); // never a secret as a command argument
+  assert.match(help.out, /'whsec_'\+require\('crypto'\)/);
+  assert.doesNotMatch(help.out, /--secret/); // never a secret as a command argument
   assert.equal(cli(["notify", "secret"], env).code, 0);
   assert.equal(cli(["notify", "secret", "bogus"], env).code, 1);
   assert.match(cli(["notify", "secret", "set"], env).out, /Usage: notify secret set <url>/);
   // Output read by a program or an assistant: a generated secret is never printed (nor saved).
   const gen = cli(["notify", "secret", "set", "https://a.example/x", "--generate"], env);
-  assert.match(gen.out, /only works at a terminal/);
+  assert.match(gen.out, /only works for a person at a terminal/);
   assert.doesNotMatch(gen.out, /whsec_/);
   assert.match(cli(["notify", "secret", "set", "http://evil.example/x"], env).out, /https/);
   assert.match(cli(["notify", "secret", "set", "https://a.example/x", "the-secret-itself"], env).out, /Usage/);
   assert.match(cli(["notify", "secret", "list"], env).out, /No signed URLs/);
+});
+
+test("a notifier that can't sign is pointed out; a newer one never is", async () => {
+  const { dirname } = await import("node:path");
+  const { rmSync, mkdirSync } = await import("node:fs");
+  const status = join(dirname(n.WAITS_FILE), "notify-status.json");
+  assert.equal(await n.notifierVersionWarning(), undefined); // none running, no service
+  const now = new Date().toISOString();
+  const run = (extra) => writeFileSync(status, JSON.stringify({ pid: process.pid, startedAt: now, heartbeat: now, state: "listening", ...extra }));
+  try {
+    run({ version: "0.0.1" }); // predates signing: no `signs`
+    assert.match(await n.notifierVersionWarning(), /version 0\.0\.1, which predates signed webhooks.*notify stop/); // no service in this fake profile
+    run({ version: "99.0.0", signs: true }); // newer: never told to go back
+    assert.equal(await n.notifierVersionWarning(), undefined);
+    run({ version: "0.0.2", signs: true });
+    assert.equal(await n.notifierVersionWarning(), undefined);
+  } finally {
+    rmSync(status, { force: true });
+  }
+  if (process.platform === "linux") {
+    // Not running, but the service starts an older pinned version at login.
+    const unit = n.serviceFile("linux");
+    mkdirSync(dirname(unit), { recursive: true });
+    writeFileSync(unit, "[Service]\nExecStart=/usr/bin/npx -y beeper-mcp-addon@0.0.1 notify run\n");
+    try {
+      assert.match(await n.notifierVersionWarning(), /service starts version 0\.0\.1/);
+      writeFileSync(unit, "[Service]\nExecStart=/usr/bin/npx -y beeper-mcp-addon@99.0.0 notify run\n");
+      assert.equal(await n.notifierVersionWarning(), undefined);
+    } finally {
+      rmSync(unit, { force: true });
+    }
+  }
+});
+
+test("signing edge cases: nothing to remove, unlisted leftovers, two diverging copies, an unreadable list", async () => {
+  const store = await import("../dist/secret-store.js");
+  // Nothing stored is not an error: removing twice, or a URL never set, or all of nothing.
+  assert.equal(await n.removeSigningSecrets(["https://never-set.example/x"]), 0);
+  assert.equal(await n.removeSigningSecrets(["all"]), 0);
+  await n.setSigningSecret("https://twice.example/x", "twice-secret-1234567");
+  assert.equal(await n.removeSigningSecrets(["https://twice.example/x"]), 1);
+  assert.equal(await n.removeSigningSecrets(["https://twice.example/x"]), 0);
+  // A secret saved but never listed (a failed or interrupted set) is still deleted by `remove all`.
+  const orphan = store.webhookSecretEntry("https://orphan.example/x");
+  await store.saveSecret("orphan-secret-1234567", orphan);
+  assert.equal(await store.lookupSecret(orphan), "orphan-secret-1234567");
+  await n.removeSigningSecrets(["all"]);
+  assert.equal(await store.lookupSecret(orphan), undefined);
+
+  // Keyring value plus a file copy (set from a session without the keyring): neither is used.
+  if ((await store.backend()) !== "file") {
+    const url = "https://two-copies.example/x";
+    await n.setSigningSecret(url, "keyring-secret-123456");
+    const e = store.webhookSecretEntry(url);
+    const { mkdirSync, rmSync } = await import("node:fs");
+    const { dirname } = await import("node:path");
+    mkdirSync(dirname(e.file), { recursive: true, mode: 0o700 });
+    writeFileSync(e.file, "file-secret-1234567890", { mode: 0o600 });
+    await assert.rejects(n.signingSecretFor(url, await n.readSigned()), /both in the system store and in/);
+    rmSync(e.file, { force: true });
+    await n.removeSigningSecrets(["all"]);
+  }
+
+  // An unreadable signed list: delivery fails (readSigned throws), lists show a warning instead of failing.
+  writeFileSync(n.SIGNED_FILE, "{not json");
+  try {
+    await assert.rejects(n.readSigned(), /not valid JSON/);
+    const shown = await n.readSignedForDisplay();
+    assert.deepEqual(shown.signed, []);
+    assert.match(shown.warning, /not valid JSON/);
+  } finally {
+    writeFileSync(n.SIGNED_FILE, JSON.stringify({ urls: [] }));
+  }
 });

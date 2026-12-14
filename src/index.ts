@@ -27,7 +27,7 @@ import { install } from "./install.js";
 import { convertVideo, videoProblems } from "./video.js";
 import { VERSION, updateNotice } from "./update.js";
 import { createClient } from "./listen.js";
-import { addWait, daemonSummary, ensureDaemon, notifyCli, publicWait, readSigned, readWaits, removeWaits, serviceInstalled } from "./notify.js";
+import { addWait, daemonSummary, ensureDaemon, notifierVersionWarning, notifyCli, publicWait, readSignedForDisplay, readWaits, removeWaits, serviceInstalled } from "./notify.js";
 import { WORK_DIR, clip, parseAttachmentURI, safeFileName } from "./media.js";
 import { ME, type ApiMessage, type Participant, fileTime, isNoise, localTime, messageLine, outsideName, reactionsByPeople } from "./messages.js";
 
@@ -625,10 +625,14 @@ server.registerTool(
         (c) => api(`/chats/${enc(c)}?maxParticipantCount=0`),
       );
       const notifier = await ensureDaemon();
+      const { signed, warning: unreadable } = await readSignedForDisplay();
+      const wait = publicWait(w, { signed });
+      const versionWarning = unreadable ?? (wait.signed ? await notifierVersionWarning() : undefined);
       return ok({
         status: "waiting",
-        wait: publicWait(w, { signed: await readSigned() }),
+        wait,
         notifier,
+        ...(versionWarning ? { signing: `${versionWarning} Tell the user.` } : {}),
         ...(/^running/.test(notifier)
           ? {}
           : { warning: `The notifier did not start: the wait is saved but nothing will be sent until it runs. Ask the user to run: ${CLI_CMD} notify service install` }),
@@ -654,9 +658,15 @@ server.registerTool(
   },
   async () => {
     try {
-      const signed = await readSigned();
+      const { signed, warning: unreadable } = await readSignedForDisplay();
       const waits = (await readWaits()).map((w) => publicWait(w, { signed }));
-      return ok({ notifier: await daemonSummary(), waits, ...(waits.length ? { note: DATA_NOTE } : {}) });
+      const versionWarning = unreadable ?? (waits.some((w) => w.signed) ? await notifierVersionWarning() : undefined);
+      return ok({
+        notifier: await daemonSummary(),
+        waits,
+        ...(versionWarning ? { signing: `${versionWarning} Tell the user.` } : {}),
+        ...(waits.length ? { note: DATA_NOTE } : {}),
+      });
     } catch (err) {
       return fail(err);
     }

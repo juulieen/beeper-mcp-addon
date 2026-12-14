@@ -89,9 +89,9 @@ Then connect once with `npx -y beeper-mcp-addon login`, or just use a tool: Beep
 - **The token stays in your system's secret store:** macOS Keychain, Windows DPAPI (encrypted for your user), or the Linux keyring (GNOME Keyring / KWallet via `secret-tool`). Without a keyring, it falls back to a file readable only by you — the same way Claude Code stores its own credentials on Linux. If a keyring shows up later, the token moves into it automatically and the file is deleted. It is never written to MCP client configs, and never passed on a command line.
 - **Everything is local.** The server only talks to Beeper Desktop on `localhost`, except the webhooks you set up with `notify` (below).
 - **Sending is explicit.** `send_file` and `notify_on_message` act on your behalf; keep your client's per-call approval on. Through MCP, a wait can only POST to an `https://` URL (or `http://` to `localhost`), and the message text isn't sent unless asked; only the `notify` CLI, run by you, can make a wait run a command.
-- **Webhook secrets never reach the assistant.** You set them with the `notify secret` CLI; they are kept in the same secret store as the token, and only the notifier reads them, to sign its POSTs (see [Signed webhooks](#signed-webhooks)).
+- **Webhook secrets stay out of the conversation.** No tool takes or returns one: you set them with the `notify secret` CLI, they are kept in the same secret store as the token, and only the notifier reads them, to sign its POSTs. An assistant that can run any shell command could still read your keyring, so keep per-command approval on (see [Signed webhooks](#signed-webhooks)).
 - **Access lasts 30 days.** Beeper's tokens expire after 30 days and can't be renewed in the background. Five days before, a tool result asks your assistant to tell you; after that, the next tool call opens Beeper so you approve access again (or run `login` yourself). A renewal asks for the same access level as before, never more: a read-only token is renewed read-only. `status` shows the expiry date.
-- `npx -y beeper-mcp-addon status` shows where the token lives and whether it's valid; `logout` revokes and deletes it.
+- `npx -y beeper-mcp-addon status` shows where the token lives and whether it's valid; `logout` revokes and deletes it. Webhook signing secrets are separate: `notify secret remove all` deletes them.
 
 ### From source
 
@@ -117,7 +117,7 @@ There is no telemetry: the addon never reports usage or installs anywhere.
 |---|---|---|
 | `BEEPER_ACCESS_TOKEN` | token saved by `login` | Beeper Desktop API token; overrides the saved one |
 | `BEEPER_URL` | `http://localhost:23373` | Base URL of the Beeper Client API |
-| `BEEPER_TOKEN_FILE` | — | Force plain files instead of the system secret store: the token at this path, and the `notify` webhook secrets in `webhook-secrets.json` next to it |
+| `BEEPER_TOKEN_FILE` | — | Force plain files instead of the system secret store: the token at this path, and the `notify` webhook secrets in a `webhook-secrets` folder next to it |
 | `BEEPER_DOWNLOAD_DIR` | `~/.cache/beeper-mcp-addon/downloads` on Linux, `<temp>/beeper-mcp-addon/downloads` elsewhere | Where downloads go when no `outputPath` (one file) or `outputDir` (a period, one subfolder per chat) is given |
 | `BEEPER_ADDON_NO_UPDATE_CHECK` | — | Set to `1` to never check for a new version |
 | `BEEPER_FFMPEG` | `ffmpeg` on `PATH` | ffmpeg used to fix videos before sending (ffprobe is looked up next to it) |
@@ -267,27 +267,29 @@ Without the service, `notify add` and `notify_on_message` start the notifier in 
 
 **Nothing is missed.** Each wait keeps the time of the last message it handled. Every time the notifier (re)connects to Beeper, after a restart, a sleep or Beeper being closed, it first reads each chat's history since then. A message is never delivered twice. If the URL fails, the notifier retries after 30 s, then less and less often (at most hourly), until it works or you remove the wait; `notify list` shows the last error.
 
-**Limits.** The notifier needs Beeper Desktop running and a valid token: when the token expires (30 days) it waits, and `notify list` says to run `login`. Up to 50 waits. Files: `notify.json` (the waits, readable only by you, since webhook URLs often contain a secret) and `notify.log`, plus `webhook-secrets.json` when signing secrets fall back to a file, in the config folder (`~/.config/beeper-mcp-addon` on Linux).
+**Limits.** The notifier needs Beeper Desktop running and a valid token: when the token expires (30 days) it waits, and `notify list` says to run `login`. Up to 50 waits. Files: `notify.json` (the waits, readable only by you, since webhook URLs often contain a secret), `notify-signed.json` (which URLs are signed, no secrets) and `notify.log`, plus a `webhook-secrets` folder when signing secrets fall back to files, in the config folder (`~/.config/beeper-mcp-addon` on Linux).
 
 ### Signed webhooks
 
-Some receivers only accept signed webhooks, so that nobody else can trigger them by POSTing to the URL. `notify secret set <url>` makes the notifier sign every POST to that exact URL with the [Standard Webhooks](https://www.standardwebhooks.com) headers (`webhook-id`, `webhook-timestamp`, `webhook-signature`), the scheme of Svix, GitLab signing tokens and Hermes Agent. A secret starting with `whsec_` is a base64 key, as in the spec; any other string is used as is. `webhook-id` is the same when a delivery is retried, so the receiver can drop a duplicate.
+Some receivers only accept signed webhooks, so that nobody else can trigger them by POSTing to the URL. `notify secret set <url>` makes the notifier sign every POST to that exact URL with the [Standard Webhooks](https://www.standardwebhooks.com) headers (`webhook-id`, `webhook-timestamp`, `webhook-signature`), the scheme of Svix, GitLab signing tokens and Hermes Agent (1.0.1 or later). A secret is printable ASCII, at least 16 bytes; one starting with `whsec_` is a base64 key, as in the spec, any other string is used as is. `webhook-id` is the same when a delivery is retried, so the receiver can drop a duplicate.
 
-The secret is kept in your system's secret store, like the token (or in a file readable only by you, in the same cases as the token), and never in `notify.json`, the waits list or a tool result. It is set from the CLI only: a wait created by the assistant with `notify_on_message` is signed without the assistant ever seeing the secret. If the notifier can't read a secret (a locked keyring, say), it doesn't send that POST unsigned: it reports the error in `notify list` and retries.
+Each secret is kept in your system's secret store, like the token (or in a file readable only by you, in the same cases as the token), one entry per URL, and never in `notify.json`, the waits list or a tool result. It is set from the CLI only: a wait created by the assistant with `notify_on_message` is signed without the assistant ever seeing the secret. If the notifier can't read a secret (a locked keyring, say), it doesn't send that POST unsigned: it reports the error in `notify list` and retries.
 
-**Hermes Agent.** Its webhook routes require a signature. With Hermes on the same machine (the [webhook adapter](https://github.com/NousResearch/hermes-agent/blob/main/apps/docs/content/en/user-guide/messaging/webhooks.mdx) enabled, default port 8644), let Hermes make the secret, then pipe it from the file where Hermes keeps it (readable only by you), so it is never shown or passed as an argument:
+The notifier that runs is the one that signs. If it predates signed webhooks, or the service starts an older version at login (after an update, say), `notify list`, `secret set`, `notify test` and the tools say so: run `notify service install` again, or `notify stop`. If the secret is set from a session without the keyring (over SSH, say) while the keyring already holds one for that URL, neither copy is used and POSTs fail until it is set again from the notifier's session. `notify secret remove all` also deletes secrets left unlisted by a failed save.
+
+**Hermes Agent.** Its webhook routes require a signature. With Hermes on the same machine (the [webhook adapter](https://github.com/NousResearch/hermes-agent/blob/main/apps/docs/content/en/user-guide/messaging/webhooks.mdx) enabled, default port 8644), Hermes 1.0.1 or later (`hermes --version`): let Hermes make the secret on a new route (`grep -iv secret` keeps the secret out of its output, which some versions print in full), then pipe it from the file where Hermes keeps it (readable only by you), so it is never shown or passed as an argument:
 
 ```bash
-hermes webhook subscribe beeper --prompt 'A Beeper message arrived (chat {chatID}, message {messageID}). {note}'
-node -e "process.stdout.write(require(process.argv[1]).beeper.secret)" "${HERMES_HOME:-$HOME/.hermes}/webhook_subscriptions.json" \
-  | npx -y beeper-mcp-addon notify secret set http://localhost:8644/webhooks/beeper
+hermes webhook subscribe beeper --prompt 'A Beeper message arrived (chat {chatID}, message {messageID}). {note}' | grep -iv secret
+node -e "try{process.stdout.write(JSON.parse(require('fs').readFileSync(process.argv[1],'utf8'))[process.argv[2]].secret)}catch{console.error('No secret for route '+process.argv[2]);process.exit(1)}" \
+  "${HERMES_HOME:-$HOME/.hermes}/webhook_subscriptions.json" beeper | npx -y beeper-mcp-addon notify secret set http://localhost:8644/webhooks/beeper
 npx -y beeper-mcp-addon notify add --chat 22565 --post http://localhost:8644/webhooks/beeper   # or ask your assistant
 npx -y beeper-mcp-addon notify test <id>
 ```
 
-Keep the payload's other fields (`sender`, `chat`, `text`) out of the prompt template: they were written by other people.
+Keep the payload's other fields (`sender`, `chat`, `text`) out of the prompt template, and don't use Hermes's `{__raw__}` (the whole payload): they were written by other people. A signature proves the POST came from your notifier, not that what's inside is safe.
 
-**Setting it up through your assistant.** The `notify_on_message` description points the assistant to `notify secret help`, which it reads only when it needs it. There it finds recipes that never print the secret: piped from where the receiver keeps it (Hermes), or made in a shell variable and piped to `notify secret set`, so only the commands appear in the conversation. For the same reason, `--generate` only prints a secret to a terminal, never to a program or an assistant reading the output.
+**Setting it up through your assistant.** The `notify_on_message` description points the assistant to `notify secret help`, which it reads only when it needs it. There it finds recipes that never print the secret: piped from where the receiver keeps it (Hermes), or made in a shell variable and piped to `notify secret set`, so only the commands appear in the conversation. For the same reason, `--generate` only prints a secret when both its input and output are a terminal, never to a program reading the output. This keeps the secret out of the conversation; it is not a wall against an assistant that can run any shell command, which could also read your keyring: keep your client's per-command approval on.
 
 ## How it works
 
