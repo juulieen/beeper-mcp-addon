@@ -18,9 +18,16 @@ const chatPath = (chatID: string) => `/chats/${encodeURIComponent(chatID)}`;
 const patchDraft = (api: Api, chatID: string, draft: { text: string } | null) =>
   api<unknown>(chatPath(chatID), { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ draft }) });
 
+/** In drafts, mention links carry more attributes (id, class, onclick) before and after href: keep only href, as in messages. */
+const simpleLinks = (html: string) =>
+  html.replace(/<a\s([^<>]*)>/gi, (tag, attrs: string) => {
+    const href = /(?:^|\s)href="([^"]*)"/i.exec(attrs)?.[1];
+    return href === undefined ? tag : `<a href="${href}">`;
+  });
+
 /** The chat's draft as plain text (Beeper returns light HTML), or undefined when there is none or it is empty. */
 export function draftOf(chat: DraftChat): { text: string; attachments: number } | undefined {
-  const text = plainText(chat.draft?.text);
+  const text = plainText(simpleLinks(chat.draft?.text ?? ""));
   const attachments = Object.keys(chat.draft?.attachments ?? {}).length;
   return text || attachments ? { text, attachments } : undefined;
 }

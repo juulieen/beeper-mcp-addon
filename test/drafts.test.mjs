@@ -77,7 +77,7 @@ test("an attachment-only draft counts as a draft", async () => {
 });
 
 test("draft text is returned without Beeper's HTML, and an empty paragraph is no draft", async () => {
-  draft = { text: '<p>Hi <a href="https://matrix.to/#/@x:beeper.local">Ana</a><br>see &amp; reply</p>' };
+  draft = { text: '<p>Hi <a id="@x:beeper.local" href="https://matrix.to/#/@x:beeper.local" class="mention" onclick="return false">@Ana</a><br>see &amp; reply</p>' };
   assert.equal((await call("get_draft")).draft.text, "Hi @Ana\nsee & reply");
   draft = { text: "<p></p>" };
   assert.equal((await call("get_draft")).draft, null);
