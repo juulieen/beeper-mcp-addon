@@ -9,6 +9,7 @@
  *   - wait_for_message: wait for an incoming message (the `watch` command does the same in the background)
  *   - get_new_messages: everything new since a given time, across chats, one compact line per message
  *   - get_reactions: who reacted to a message, by name
+ *   - set_draft / get_draft / clear_draft: drafts, without opening the chat or sending anything
  *
  * Run it alongside the official Beeper MCP, not instead of it.
  */
@@ -27,6 +28,7 @@ import { install } from "./install.js";
 import { convertVideo, videoProblems } from "./video.js";
 import { VERSION, updateNotice } from "./update.js";
 import { createClient } from "./listen.js";
+import { type DraftChat, clearDraft, draftOf, readChat, setDraft } from "./drafts.js";
 import { addWait, daemonSummary, ensureDaemon, notifierVersionWarning, notifyCli, publicWait, readSignedForDisplay, readWaits, removeWaits, serviceInstalled } from "./notify.js";
 import { WORK_DIR, clip, parseAttachmentURI, safeFileName } from "./media.js";
 import { ME, type ApiMessage, type Participant, fileTime, isNoise, localTime, messageLine, outsideName, reactionsByPeople } from "./messages.js";
@@ -258,7 +260,7 @@ const server = new McpServer(
     instructions:
       "Companion to the official Beeper MCP: every photo or video of a chat over a period (download_attachment), " +
       "large local files and phone videos fixed for WhatsApp (send_file), catching up on many chats in one compact call (get_new_messages), " +
-      "who reacted by name (get_reactions), waiting for a reply (wait_for_message) and durable waits that call a webhook when a message arrives (notify_on_message). " +
+      "who reacted by name (get_reactions), drafts written without opening the chat or sending (set_draft, get_draft, clear_draft), waiting for a reply (wait_for_message) and durable waits that call a webhook when a message arrives (notify_on_message). " +
       "Use the official MCP for contacts, new chats, reactions, edits and deletes. " +
       "send_file and notify_on_message act on the user's behalf: confirm with the user first.\n\n" +
       "Waiting for a reply or an incoming message:\n" +
@@ -831,6 +833,77 @@ server.registerTool(
         peopleWhoReacted: new Set((message.reactions ?? []).map((r) => r.participantID ?? r.id)).size,
         note: DATA_NOTE,
       });
+    } catch (err) {
+      return fail(err);
+    }
+  },
+);
+
+// Drafts: the official MCP only writes one through focus_app, which opens the chat in Beeper's window.
+const draftChat = (c: DraftChat) => ({ chatID: c.localChatID ?? c.id, title: clip(c.title, 100), network: c.network });
+const draftResult = (d: { text: string; attachments: number }) => ({ text: d.text, ...(d.attachments ? { attachments: d.attachments } : {}) });
+
+server.registerTool(
+  "set_draft",
+  {
+    title: "Write a draft in a Beeper chat",
+    description:
+      "Put text in a chat's message box as a draft, without sending it and without opening the chat in Beeper's window: " +
+      "it also works while the screen is locked. The user reviews and sends it themselves; the text syncs to their other devices. " +
+      "The draft is read back to check that it landed (this can take a few seconds). " +
+      "If the chat already has a draft, it is left unchanged and returned in an error: confirm with the user before passing replace: true. " +
+      "Drafts can't target a thread or reply to a message: they land in the main chat.",
+    inputSchema: {
+      chatID: z.string().describe("Chat ID (or local chat ID)"),
+      text: z.string().min(1).describe("Draft text, Markdown allowed. Mention someone with [@Name](https://matrix.to/#/<userID>)"),
+      replace: z.boolean().optional().describe("Overwrite the chat's current draft, attachments included (default false). Replaces what the user wrote: confirm first"),
+    },
+    // destructive because `replace` can overwrite the user's own draft.
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+  },
+  async ({ chatID, text, replace }) => {
+    try {
+      const { chat, draft, replaced } = await setDraft(api, chatID, text, replace);
+      return ok({ status: "draft saved, not sent", ...draftChat(chat), draft: draftResult(draft), ...(replaced ? { replaced: draftResult(replaced) } : {}), note: DATA_NOTE });
+    } catch (err) {
+      return fail(err);
+    }
+  },
+);
+
+server.registerTool(
+  "get_draft",
+  {
+    title: "Read a chat's draft",
+    description: "The draft currently in a chat's message box: its text (plain, without formatting) and how many attachments it has, or null when there is none.",
+    inputSchema: { chatID: z.string().describe("Chat ID (or local chat ID)") },
+    annotations: { readOnlyHint: true, openWorldHint: false },
+  },
+  async ({ chatID }) => {
+    try {
+      const chat = await readChat(api, chatID);
+      const draft = draftOf(chat);
+      return ok({ ...draftChat(chat), draft: draft ? draftResult(draft) : null, note: DATA_NOTE });
+    } catch (err) {
+      return fail(err);
+    }
+  },
+);
+
+server.registerTool(
+  "clear_draft",
+  {
+    title: "Remove a chat's draft",
+    description:
+      "Empty a chat's message box, attachments included. Nothing is sent. Returns the text that was removed. " +
+      "It may be something the user wrote: confirm with the user first.",
+    inputSchema: { chatID: z.string().describe("Chat ID (or local chat ID)") },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
+  },
+  async ({ chatID }) => {
+    try {
+      const { chat, removed } = await clearDraft(api, chatID);
+      return ok({ status: removed ? "draft removed" : "no draft", ...draftChat(chat), ...(removed ? { removed: draftResult(removed) } : {}), note: DATA_NOTE });
     } catch (err) {
       return fail(err);
     }

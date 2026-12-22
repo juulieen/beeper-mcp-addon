@@ -1,6 +1,6 @@
 # beeper-mcp-addon — notes for agents
 
-MCP server published on npm that adds what Beeper Desktop's built-in MCP (4.3.326+) still lacks: batch media downloads, large files by path with phone-video fixes, catching up on many chats, who reacted by name, and waiting for messages. Tools the official MCP now has (contacts, new chats, react, edit, delete) were removed: don't add them back. It runs **next to** the official Beeper MCP and only talks to Beeper Desktop's local Client API (`http://localhost:23373`, OpenAPI at `/v1/spec`). Public repo, used by other people: everything user-facing is in English.
+MCP server published on npm that adds what Beeper Desktop's built-in MCP (4.3.326+) still lacks: batch media downloads, large files by path with phone-video fixes, catching up on many chats, who reacted by name, drafts without opening the chat, and waiting for messages. Tools the official MCP now has (contacts, new chats, react, edit, delete) were removed: don't add them back. It runs **next to** the official Beeper MCP and only talks to Beeper Desktop's local Client API (`http://localhost:23373`, OpenAPI at `/v1/spec`). Public repo, used by other people: everything user-facing is in English.
 
 ## Commands
 
@@ -19,11 +19,12 @@ The `pre-commit` hook (`scripts/hooks/`, enabled by `npm install`) runs `check` 
 
 ## Files
 
-- `src/index.ts`: CLI dispatch (`install`, `login`, `status`, `watch`…), then the MCP server: token renewal (expiry or 401 → approve again in Beeper, same scope, retried once; a token approved during this run is never asked for again), instructions, the 8 tools, the wrapper that adds the update and token-expiry notices.
+- `src/index.ts`: CLI dispatch (`install`, `login`, `status`, `watch`…), then the MCP server: token renewal (expiry or 401 → approve again in Beeper, same scope, retried once; a token approved during this run is never asked for again), instructions, the 11 tools, the wrapper that adds the update and token-expiry notices.
 - `src/auth.ts`: OAuth with Beeper (PKCE, dynamic registration), `getToken`, `tokenInfo` / `tokenExpiry` (expiry and scope from `/oauth/userinfo`; tokens last 30 days), `savedScope` (a renewal asks for the same access level, never more; a token saved without its scope gets it from `tokenInfo` while it still works), `status`.
 - `src/secret-store.ts`: secrets in macOS Keychain / Windows DPAPI / Linux Secret Service, fallback file 0600; moves a file token into a keyring once one exists (webhook secrets don't migrate: a keyring value plus a file copy is an error). Entries: the token (`TOKEN_ENTRY`) and one per signed webhook URL (`webhookSecretEntry`, named by a hash of the URL). `lookupSecret` is the strict read (store error ≠ nothing stored) used for webhook secrets.
 - `src/install.ts`: adds/removes the server in 8 MCP clients (JSON, VS Code `servers`, Codex TOML, Claude Code CLI).
 - `src/messages.ts`: compact one-line view of messages and reactions for the agent (`get_new_messages`, `get_reactions`), `fileTime` (file names of batch downloads).
+- `src/drafts.ts`: set, read and clear a chat's draft, reading it back until Beeper has applied it (`set_draft`, `get_draft`, `clear_draft`).
 - `src/listen.ts`: Beeper WebSocket (`/v1/ws`) + history, shared by `watch`, `wait_for_message` and the notifier.
 - `src/notify.ts`: durable waits (`notify` CLI and the `notify_on_message` / `list_notifications` / `cancel_notification` tools): the 0600 waits file under a lock, the background notifier (catch-up from each wait's `since` on every connection, ordered delivery with retries, heartbeat file), Standard Webhooks signing (`notify secret`, CLI only; `notify-signed.json` lists the URLs, the secrets are in the secret store; setup guide in `notify secret help`), and the user service (systemd / launchd / logon task).
 - `src/watch.ts`: `watch` command (also the `beeper-watch` bin). `src/video.ts`: ffprobe check + ffmpeg conversion. `src/update.ts`: once-a-day update notice. `src/media.ts`: `beeper-mcp://` URIs, `safeFileName` (sender-chosen attachment names), `WORK_DIR` (per-user folder for downloads and converted videos: `~/.cache/beeper-mcp-addon` on Linux), `clip` (limits text from outside).
@@ -55,6 +56,7 @@ The `pre-commit` hook (`scripts/hooks/`, enabled by `npm install`) runs `check` 
 - Message text is light HTML (`<p>`, `<br>`, mentions as `<a href="https://matrix.to/#/…">Name</a>`): `plainText()` in `messages.ts` cleans it.
 - `GET /v1/messages/search` accepts `limit` ≤ 20 (more → "400 Invalid input"); `mediaTypes` has no `audio`. It works without `query` (used for batch downloads by `chatIDs` + `mediaTypes` + dates). `dateAfter` and `dateBefore` are both exclusive. Attachment `type` is `img`, `video`, `audio` or `unknown`; stickers have `isSticker`. An unknown chat ID gives 404. `/chats/search` `query` matches words of the title.
 - Reactions carry a `participantID` only: names come from the chat's participants (`GET /v1/chats/{id}?maxParticipantCount=500`). Reaction events also appear as messages of type `REACTION`; skip them.
+- Drafts: `PATCH /v1/chats/{id}` with `draft: { text }` or `draft: null`. A new draft is only accepted while the current one is empty, and changes show about 1 s after the answer: poll. The text comes back as light HTML, like messages. Draft attachments stay on the device that made them; only the text syncs.
 - Many group chats are muted: don't exclude muted chats by default.
 - `/chats/search?lastActivityAfter=` also returns chats with no `lastActivity` (dozens, with no recent message): filter them out.
 

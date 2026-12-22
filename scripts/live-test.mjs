@@ -106,6 +106,23 @@ try {
   if (!lines.some((l) => l.includes(`#${a.messageID}`) && l.includes(edited))) throw new Error(`edit not seen in get_new_messages: ${JSON.stringify(news)}`);
   step("get_new_messages shows an edited message's new text");
 
+  // Drafts. A draft already in the chat is left alone.
+  if ((await call("get_draft", { chatID })).draft) console.log("- drafts skipped (the test chat already has one)");
+  else {
+    try {
+      await call("set_draft", { chatID, text: "beeper-mcp-addon live test: draft" });
+      const refused = await call("set_draft", { chatID, text: "other" }).then(() => false, (e) => /already has a draft/.test(e.message));
+      if (!refused) throw new Error("set_draft overwrote a draft without replace");
+      await call("set_draft", { chatID, text: "beeper-mcp-addon live test: draft 2", replace: true });
+      const { draft } = await call("get_draft", { chatID });
+      if (!draft?.text.includes("draft 2")) throw new Error(`draft not replaced: ${JSON.stringify(draft)}`);
+    } finally {
+      await call("clear_draft", { chatID });
+    }
+    if ((await call("get_draft", { chatID })).draft) throw new Error("draft not cleared");
+    step("set_draft, get_draft and clear_draft");
+  }
+
   if (spawnSync("ffmpeg", ["-version"], { stdio: "ignore" }).status === 0) {
     const video = join(dir, "pixel.mp4");
     spawnSync("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=320x180:rate=60:duration=1",
