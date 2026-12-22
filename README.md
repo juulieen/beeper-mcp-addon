@@ -16,8 +16,9 @@ Beeper Desktop ships a built-in MCP server, so an AI assistant can search and se
 - It sends files passed **inline as base64**, up to about 7 MB, and sends phone videos as they are, even when WhatsApp then plays them badly.
 - Catching up on many chats returns full messages, 20 at a time, without saying whether each account is connected.
 - It shows reactions by user ID, not by name, and it can't **wait** for a reply.
+- It writes a **draft** only by opening the chat in Beeper's window, so not while the screen is locked.
 
-This small MCP server fills those gaps on top of the Beeper Client API, as eight tools:
+This small MCP server fills those gaps on top of the Beeper Client API, as eleven tools:
 
 | Tool | What it does |
 |---|---|
@@ -26,6 +27,9 @@ This small MCP server fills those gaps on top of the Beeper Client API, as eight
 | `wait_for_message` | Waits for an incoming message (a reply, say) and returns it, so the assistant doesn't have to poll |
 | `get_new_messages` | Everything that arrived since a given time, across chats, in one call and in a compact form, with the connection state of each account |
 | `get_reactions` | Who reacted to a message, by name (to count the 👍 on "who's in?") |
+| `set_draft` | Puts text in a chat's message box for you to review and send, without opening the chat, even with the screen locked |
+| `get_draft` | Reads a chat's current draft |
+| `clear_draft` | Removes it |
 | `notify_on_message` | A wait that outlives the conversation: when the message arrives, a background notifier calls a webhook (one that wakes the assistant, say) |
 | `list_notifications` | The waits still active, and whether the notifier runs |
 | `cancel_notification` | Deletes a wait |
@@ -176,6 +180,20 @@ It's made for periodic checks ("anything new in the club's groups since this mor
 
 `chatID`, `messageID`. Returns each reaction with how many people used it and their names (`[me]` for you).
 
+### `set_draft`
+
+`chatID`, `text` (Markdown allowed; mention someone with `[@Name](https://matrix.to/#/<userID>)`) and optionally `replace` (default `false`). Nothing is sent: the draft waits in the chat's message box, and its text syncs to your other devices. Beeper applies a draft about a second after accepting it, so the tool reads it back, for up to 8 seconds, before saying it landed.
+
+If the chat already has a draft, it's left unchanged and the error gives its text. `replace: true` overwrites it, attachments included, and returns the old text (your client should ask first). Drafts are text only, and can't target a thread or reply to a message: they land in the main chat.
+
+### `get_draft`
+
+`chatID`. Returns the draft's text and its number of attachments, or `null` when there is none.
+
+### `clear_draft`
+
+`chatID`. Removes the draft, attachments included, checks that it's gone and returns the text it had. Your client should ask first.
+
 ### `notify_on_message`
 
 `chatID`, `url`, and optionally `from` (part of the sender's name or ID), `since` (ISO time, at most 7 days ago: also act on a message already received after it; default now), `once` (default `true`: done after the first message; `false` calls the URL for every message) and `includeText` (default `false`; only with `once: true`: forwarding the text of every message can only be set up with the `notify` CLI). Saves the wait and starts the background notifier if needed (see [Durable waits](#durable-waits-notify)). The `url` must be `https://`, or `http://` to `localhost`. The POST is signed if you have set a secret for that URL with `notify secret set` (see [Signed webhooks](#signed-webhooks)); the assistant can't set one. Returns the wait, with its `id` (and `signed: true` when signed), and the notifier's state.
@@ -293,7 +311,7 @@ Keep the payload's other fields (`sender`, `chat`, `text`) out of the prompt tem
 
 ## How it works
 
-A few small TypeScript files that call the local Beeper Client API: `/v1/assets/download`, `/v1/assets/upload`, `/v1/chats/{chatID}/messages` (send and read), `/v1/messages/search`, `/v1/chats/search`, `/v1/chats/{chatID}` and `/v1/accounts`, plus Beeper's WebSocket (`/v1/ws`) for real-time messages. Everything stays on your machine; the server only talks to Beeper Desktop on `localhost` (and, once a day at most, to npm and GitHub to check for a new version).
+A few small TypeScript files that call the local Beeper Client API: `/v1/assets/download`, `/v1/assets/upload`, `/v1/chats/{chatID}/messages` (send and read), `/v1/messages/search`, `/v1/chats/search`, `/v1/chats/{chatID}` (read, and write drafts) and `/v1/accounts`, plus Beeper's WebSocket (`/v1/ws`) for real-time messages. Everything stays on your machine; the server only talks to Beeper Desktop on `localhost` (and, once a day at most, to npm and GitHub to check for a new version).
 
 ## License
 

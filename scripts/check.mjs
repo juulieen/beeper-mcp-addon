@@ -40,7 +40,7 @@ for (let i = start + 2; start >= 0 && lines[i]?.startsWith("|"); i++) toolTable.
 expect(same(codeTools, manifestTools), `manifest.json tools [${manifestTools}] != code [${codeTools}]`);
 expect(same(toolTable, codeTools), `README tool table [${toolTable}] != code [${codeTools}]`);
 for (const t of codeTools) expect(readme.includes(`### \`${t}\``), `README has no "### \`${t}\`" section`);
-const countWord = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"][codeTools.length];
+const countWord = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve"][codeTools.length];
 expect(readme.includes(`as ${countWord} tools`), `README should say "as ${countWord} tools"`);
 
 // 4. Every environment variable the code reads is documented (test-only ones excepted).
