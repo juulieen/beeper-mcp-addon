@@ -24,7 +24,8 @@ before(async () => {
       const next = JSON.parse(body).draft;
       patches.push(next);
       if (next && draft) return reply(400, { message: "draft is not empty" });
-      setTimeout(() => (draft = next), 400);
+      // The real one stores the text as light HTML.
+      setTimeout(() => (draft = next && { ...next, text: `<p>${next.text}</p>` }), 400);
       return reply(200, {});
     }
     if (req.method !== "GET") others.push(`${req.method} ${req.url}`);
@@ -53,7 +54,7 @@ test("set_draft waits until the draft shows, and sends nothing", async () => {
   const r = await call("set_draft", { text: "Hello **you**" });
   assert.equal(r.draft?.text, "Hello **you**", JSON.stringify(r));
   assert.equal(r.chatID, "42");
-  assert.deepEqual(draft, { text: "Hello **you**" });
+  assert.deepEqual(patches, [{ text: "Hello **you**" }]);
   assert.deepEqual(others, []); // no POST to /messages, nothing but the chat itself
 });
 
@@ -73,6 +74,13 @@ test("an attachment-only draft counts as a draft", async () => {
   draft = { text: "", attachments: { a1: { fileName: "a.pdf" } } };
   assert.deepEqual((await call("get_draft")).draft, { text: "", attachments: 1 });
   assert.match((await call("set_draft", { text: "new" })).error, /1 attachment/);
+});
+
+test("draft text is returned without Beeper's HTML, and an empty paragraph is no draft", async () => {
+  draft = { text: '<p>Hi <a href="https://matrix.to/#/@x:beeper.local">Ana</a><br>see &amp; reply</p>' };
+  assert.equal((await call("get_draft")).draft.text, "Hi @Ana\nsee & reply");
+  draft = { text: "<p></p>" };
+  assert.equal((await call("get_draft")).draft, null);
 });
 
 test("get_draft and clear_draft", async () => {

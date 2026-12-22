@@ -188,7 +188,7 @@ If the chat already has a draft, it's left unchanged and the error gives its tex
 
 ### `get_draft`
 
-`chatID`. Returns the draft's text and its number of attachments, or `null` when there is none.
+`chatID`. Returns the draft's text (plain, without its formatting; mentions as `@Name`) and its number of attachments, or `null` when there is none.
 
 ### `clear_draft`
 

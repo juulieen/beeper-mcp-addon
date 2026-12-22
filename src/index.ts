@@ -875,7 +875,7 @@ server.registerTool(
   "get_draft",
   {
     title: "Read a chat's draft",
-    description: "The draft currently in a chat's message box: its text and how many attachments it has, or null when there is none.",
+    description: "The draft currently in a chat's message box: its text (plain, without formatting) and how many attachments it has, or null when there is none.",
     inputSchema: { chatID: z.string().describe("Chat ID (or local chat ID)") },
     annotations: { readOnlyHint: true, openWorldHint: false },
   },

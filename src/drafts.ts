@@ -1,4 +1,6 @@
 /** Drafts through the Beeper Client API: nothing is opened in Beeper's window, and nothing is sent. */
+import { plainText } from "./messages.js";
+
 export type DraftChat = {
   id: string;
   localChatID?: string;
@@ -16,11 +18,11 @@ const chatPath = (chatID: string) => `/chats/${encodeURIComponent(chatID)}`;
 const patchDraft = (api: Api, chatID: string, draft: { text: string } | null) =>
   api<unknown>(chatPath(chatID), { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ draft }) });
 
-/** The chat's draft, or undefined when there is none (Beeper may also return an empty one). */
+/** The chat's draft as plain text (Beeper returns light HTML), or undefined when there is none or it is empty. */
 export function draftOf(chat: DraftChat): { text: string; attachments: number } | undefined {
-  const text = chat.draft?.text ?? "";
+  const text = plainText(chat.draft?.text);
   const attachments = Object.keys(chat.draft?.attachments ?? {}).length;
-  return text.trim() || attachments ? { text, attachments } : undefined;
+  return text || attachments ? { text, attachments } : undefined;
 }
 
 export const readChat = (api: Api, chatID: string) => api<DraftChat>(`${chatPath(chatID)}?maxParticipantCount=0`);

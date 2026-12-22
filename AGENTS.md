@@ -56,7 +56,7 @@ The `pre-commit` hook (`scripts/hooks/`, enabled by `npm install`) runs `check` 
 - Message text is light HTML (`<p>`, `<br>`, mentions as `<a href="https://matrix.to/#/…">Name</a>`): `plainText()` in `messages.ts` cleans it.
 - `GET /v1/messages/search` accepts `limit` ≤ 20 (more → "400 Invalid input"); `mediaTypes` has no `audio`. It works without `query` (used for batch downloads by `chatIDs` + `mediaTypes` + dates). `dateAfter` and `dateBefore` are both exclusive. Attachment `type` is `img`, `video`, `audio` or `unknown`; stickers have `isSticker`. An unknown chat ID gives 404. `/chats/search` `query` matches words of the title.
 - Reactions carry a `participantID` only: names come from the chat's participants (`GET /v1/chats/{id}?maxParticipantCount=500`). Reaction events also appear as messages of type `REACTION`; skip them.
-- Drafts: `PATCH /v1/chats/{id}` with `draft: { text }` or `draft: null`. A new draft is only accepted while the current one is empty, and changes show about 1 s after the answer: poll. Draft attachments stay on the device that made them; only the text syncs.
+- Drafts: `PATCH /v1/chats/{id}` with `draft: { text }` or `draft: null`. A new draft is only accepted while the current one is empty, and changes show about 1 s after the answer: poll. The text comes back as light HTML, like messages. Draft attachments stay on the device that made them; only the text syncs.
 - Many group chats are muted: don't exclude muted chats by default.
 - `/chats/search?lastActivityAfter=` also returns chats with no `lastActivity` (dozens, with no recent message): filter them out.
 
